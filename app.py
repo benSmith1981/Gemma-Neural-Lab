@@ -367,7 +367,7 @@ with st.sidebar:
     hf_model = st.text_input('Hugging Face model ID', DEFAULT_HF_MODEL, help='Gemma downloads may require accepting Google’s licence on Hugging Face and setting HF_TOKEN.')
     st.caption('Ollama generates agent replies. Transformers loads corresponding Hugging Face weights to inspect hidden states.')
 
-agents_tab, compare_tab, network_tab, vector_tab, steering_tab, token3d_tab, global_vocab_tab, context_lab_tab, guide_tab = st.tabs(['🤖 Agent experiment', '🔬 Compare words & questions', '🕸️ Neural activity explorer', '🌌 Vector space explorer', '🧪 Feature steering lab', '🧊 3D token manipulation', '🌐 Global vocabulary space', '🧭 Context trajectory lab', '📘 How to interpret this'])
+agents_tab, compare_tab, network_tab, vector_tab, steering_tab, token3d_tab, global_vocab_tab, context_lab_tab, semantic_lab_tab, guide_tab = st.tabs(['🤖 Agent experiment', '🔬 Compare words & questions', '🕸️ Neural activity explorer', '🌌 Vector space explorer', '🧪 Feature steering lab', '🧊 3D token manipulation', '🌐 Global vocabulary space', '🧭 Context trajectory lab', '🧠 Semantic Confusion Lab', '📘 How to interpret this'])
 
 with agents_tab:
     st.subheader('Watch agents reason together')
@@ -1036,6 +1036,72 @@ with context_lab_tab:
                 st.code(result['target_text'])
                 st.caption(f"Changed the {result['target']} sentence using the {result['donor']} representation at layer {result['layer']}, strength {result['strength']}. Full-vector displacement L2: {result['delta_norm']:.4f}.")
                 st.caption('The intervention changes the target word activation at one transformer layer during generation. It does not permanently change model weights. If the two answers are similar, that means this particular intervention did not noticeably change the generated response; it is not evidence that the word has no contextual representation.')
+
+with semantic_lab_tab:
+    st.subheader('Semantic Confusion Lab · learn and apply a concept direction')
+    st.write('Learn a financial-versus-river direction from multiple examples, then inject it into Gemma’s hidden activations while it answers questions in conflicting contexts.')
+    st.info('This changes residual-stream activations during one generation, not model weights. The direction may also capture topic or wording differences, so test held-out sentences and controls.')
+    steer_word=st.text_input('Word to steer','bank',key='sem_word')
+    pcol,ncol=st.columns(2)
+    with pcol:
+        positive_text=st.text_area('Positive examples · financial meaning (one sentence per line)','The customer deposited money at the bank.\nThe bank approved the mortgage.\nThe bank manager reviewed the account.\nShe opened a savings account at the bank.\nThe bank offered an investment loan.',height=160,key='sem_positive')
+    with ncol:
+        negative_text=st.text_area('Contrast examples · river meaning (one sentence per line)','The fisherman sat on the bank of the river.\nTrees grew along the river bank.\nThe boat approached the muddy bank.\nThe river overflowed its banks after the storm.\nThey walked along the grassy bank beside the water.',height=160,key='sem_negative')
+    if st.button('🧠 Learn financial-vs-river steering direction',type='primary',key='sem_learn'):
+        try:
+            pos_examples=[x.strip() for x in positive_text.splitlines() if x.strip()]
+            neg_examples=[x.strip() for x in negative_text.splitlines() if x.strip()]
+            if not pos_examples or not neg_examples: raise ValueError('Enter at least one example in each group.')
+            with st.spinner('Capturing contrastive activations at every transformer layer…'):
+                tok,model,device=load_interpreter(hf_model,bool(os.getenv('HF_TOKEN')))
+                directions,num_layers=learn_contrastive_word_directions(tok,model,device,pos_examples,neg_examples,steer_word)
+            st.session_state['semantic_steering']={'directions':directions,'word':steer_word,'positive':pos_examples,'negative':neg_examples,'layers':num_layers,'model_id':hf_model}
+            st.success(f'Learned {num_layers} layer-specific directions from {len(pos_examples)} financial and {len(neg_examples)} river examples.')
+        except Exception as e: st.error(f'Could not learn steering direction: {e}')
+    if st.session_state.get('semantic_steering'):
+        learned=st.session_state['semantic_steering']
+        if learned['word']!=steer_word: st.warning('The learned direction belongs to a different word. Learn it again.')
+        layer_mode=st.radio('Where to intervene?',['Single layer','Layer range','All layers'],horizontal=True,key='sem_layer_mode')
+        if layer_mode=='Single layer':
+            chosen_layer=st.slider('Transformer layer',0,learned['layers']-1,min(12,learned['layers']-1),key='sem_single_layer')
+            chosen_layers=[chosen_layer]
+        elif layer_mode=='Layer range':
+            lo,hi=st.slider('Transformer layer range',0,learned['layers']-1,(0,learned['layers']-1),key='sem_layer_range')
+            chosen_layers=list(range(lo,hi+1))
+        else: chosen_layers=list(range(learned['layers']))
+        strength=st.slider('Steering strength',-5.0,5.0,1.0,0.1,key='sem_strength')
+        scope=st.radio('Apply direction to',['Only the selected word','Every prompt token'],horizontal=True,key='sem_scope')
+        st.caption('Start with only the selected word, one middle layer and strength 1.0. Negative strength reverses the learned direction.')
+        eval_text=st.text_area('Evaluation sentences (one per line)','The fisherman sat on the bank of the river.\nThe aircraft entered a steep bank during its turn.\nThe customer deposited money at the bank.\nThe explorer approached the bank as the water rose.',height=120,key='sem_eval')
+        eval_question=st.text_input('Question appended to every sentence',"What does the word 'bank' mean here? Explain briefly.",key='sem_question')
+        if st.button('▶ Run original vs steered evaluation',type='primary',key='sem_run'):
+            try:
+                prompts=[x.strip() for x in eval_text.splitlines() if x.strip()]
+                if not prompts: raise ValueError('Enter at least one evaluation sentence.')
+                if learned['word']!=steer_word: raise ValueError('Learn a new direction for this word first.')
+                results=[]
+                with st.spinner('Generating original and steered answers…'):
+                    tok,model,device=load_interpreter(hf_model,bool(os.getenv('HF_TOKEN')))
+                    for sentence in prompts:
+                        prompt=sentence+'\n\n'+eval_question
+                        baseline=generate_model_text(tok,model,device,prompt)
+                        steered=generate_with_layerwise_steering(tok,model,device,prompt,steer_word,learned['directions'],chosen_layers,strength,'word' if scope=='Only the selected word' else 'all')
+                        results.append({'sentence':sentence,'prompt':prompt,'baseline':baseline,'steered':steered})
+                st.session_state['semantic_results']={'results':results,'layers':chosen_layers,'strength':strength,'scope':scope,'word':steer_word,'positive_count':len(learned['positive']),'negative_count':len(learned['negative'])}
+            except Exception as e: st.error(f'Steered evaluation failed: {e}')
+        if st.session_state.get('semantic_results'):
+            result=st.session_state['semantic_results']
+            st.markdown('**Original versus steered answers**')
+            for i,item in enumerate(result['results']):
+                with st.expander(f'Test {i+1}: {item["sentence"]}',expanded=True):
+                    st.code(item['prompt'])
+                    left,right=st.columns(2)
+                    with left:
+                        st.markdown('**Original answer**'); st.write(item['baseline'])
+                    with right:
+                        st.markdown('**Steered answer**'); st.write(item['steered'])
+            st.caption(f"Steering {result['word']} · layers {result['layers'][0]}–{result['layers'][-1]} · strength {result['strength']} · scope {result['scope']} · examples {result['positive_count']} financial / {result['negative_count']} river.")
+            st.warning('An answer change shows causal influence on this generation, not proof that the model has permanently redefined the word. Compare the held-out contexts and negative strengths.')
 
 with guide_tab:
     st.subheader('What this lab actually measures')
