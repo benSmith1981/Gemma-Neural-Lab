@@ -147,21 +147,64 @@ def get_global_token_id(tok, word):
     token_id=next(iter(variants))
     return token_id,[token_id]
 
-def nearest_vocab_tokens(tok, model, word, top_k=12):
+def nearest_vocab_tokens(tok, model, word, top_k=100):
     import torch
     token_id, ids = get_global_token_id(tok, word)
     if token_id is None:
         return None, ids, []
     weight = model.get_input_embeddings().weight.detach().float()
     query = torch.nn.functional.normalize(weight[token_id:token_id+1], dim=-1)
-    all_norm = torch.nn.functional.normalize(weight, dim=-1)
-    scores = (query @ all_norm.T).squeeze(0)
-    values, indices = torch.topk(scores, k=min(top_k+1, scores.numel()))
+    # Chunk the vocabulary matrix to avoid allocating a second full-size copy
+    # of the embedding table on memory-constrained machines.
+    best_scores=torch.empty(0,dtype=torch.float32)
+    best_indices=torch.empty(0,dtype=torch.long)
+    chunk_size=8192
+    for start in range(0,weight.shape[0],chunk_size):
+        chunk=weight[start:start+chunk_size]
+        scores=torch.nn.functional.normalize(chunk,dim=-1) @ query.T
+        scores=scores.squeeze(-1)
+        indices=torch.arange(start,start+len(scores),dtype=torch.long)
+        best_scores=torch.cat([best_scores,scores.cpu()])
+        best_indices=torch.cat([best_indices,indices])
+        if best_scores.numel()>top_k+1:
+            best_scores,order=torch.topk(best_scores,top_k+1)
+            best_indices=best_indices[order]
+    values,order=torch.topk(best_scores,min(top_k+1,best_scores.numel()))
+    indices=best_indices[order]
     results=[]
-    for score, idx in zip(values.tolist(), indices.tolist()):
-        if idx == token_id: continue
-        results.append((int(idx), tok.convert_ids_to_tokens(int(idx)), float(score)))
-    return token_id, ids, results
+    for score,idx in zip(values.tolist(),indices.tolist()):
+        if idx!=token_id:
+            results.append((int(idx),tok.convert_ids_to_tokens(int(idx)),float(score)))
+        if len(results)>=top_k: break
+    return token_id,ids,results
+
+def capture_layerwise_word_representations(tok,model,device,prompt,word):
+    import torch
+    try:
+        encoded=tok(prompt,return_tensors='pt',return_offsets_mapping=True,truncation=True,max_length=256)
+        offsets=encoded.pop('offset_mapping')[0].tolist()
+        char_start=prompt.lower().find(word.lower())
+        if char_start<0: raise ValueError(f'Word “{word}” was not found in the prompt.')
+        char_end=char_start+len(word)
+        positions=[i for i,(a,b) in enumerate(offsets) if b>a and a<char_end and b>char_start]
+    except (TypeError,NotImplementedError):
+        encoded=tok(prompt,return_tensors='pt',truncation=True,max_length=256)
+        ids=encoded['input_ids'][0].tolist()
+        word_ids=tok.encode(' '+word,add_special_tokens=False)
+        positions=[]
+        for i in range(len(ids)-len(word_ids)+1):
+            if ids[i:i+len(word_ids)]==word_ids:
+                positions.extend(range(i,i+len(word_ids))); break
+    encoded={k:v.to(device) for k,v in encoded.items()}
+    with torch.no_grad():
+        out=model(**encoded,output_hidden_states=True,use_cache=False,return_dict=True)
+    if not positions:
+        raise ValueError(f'Could not locate token positions for “{word}” in this prompt.')
+    layer_vectors=[]
+    for layer_index,state in enumerate(out.hidden_states):
+        vector=state[0,positions,:].float().mean(dim=0).detach().cpu().numpy()
+        layer_vectors.append(vector)
+    return positions,np.asarray(layer_vectors)
 
 def generate_with_global_embedding_edits(tok, model, device, prompt, edits, max_new_tokens=120):
     import torch
@@ -634,7 +677,7 @@ with global_vocab_tab:
                 tok,model,device=load_interpreter(hf_model,bool(os.getenv('HF_TOKEN')))
                 records=[]; word_data={}
                 for word in vocab_targets:
-                    token_id, pieces, neighbours=nearest_vocab_tokens(tok,model,word,10)
+                    token_id, pieces, neighbours=nearest_vocab_tokens(tok,model,word,100)
                     variants=get_global_token_variants(tok,word)
                     if token_id is None or not variants:
                         records.append({'Word':word,'Token pieces':str(tok.convert_ids_to_tokens(pieces)),'Status':'No single-token variant found; cannot safely edit'})
@@ -679,7 +722,67 @@ with global_vocab_tab:
             st.markdown('**Nearest neighbours in Gemma’s original input-embedding space**')
             source_word=st.selectbox('Choose a word to inspect',list(gd['words']),key='global_vocab_source')
             src=gd['words'][source_word]
-            st.dataframe(pd.DataFrame([{'Token':t,'Cosine similarity':round(score,4)} for _,t,score in src['neighbours']]),use_container_width=True,hide_index=True)
+            neighbour_limit=st.select_slider('Number of nearest vocabulary entries to display',[10,25,50,100],value=100,key='global_neighbour_limit')
+            neighbour_rows=[{'Token ID':i,'Token':t,'Cosine similarity':round(score,5)} for i,t,score in src['neighbours'][:neighbour_limit]]
+            st.dataframe(pd.DataFrame(neighbour_rows),use_container_width=True,hide_index=True)
+            st.caption('Cosine similarity is calculated directly from the selected input-embedding vector and vocabulary vectors. It is a geometric similarity, not a guaranteed synonym or human-readable definition.')
+            if len(src['neighbours'])>=3:
+                st.markdown('**3D map of nearest vocabulary entries**')
+                n_vectors=[src['vector']]
+                n_labels=[source_word]
+                n_scores=[1.0]
+                for nid,ntoken,nscore in src['neighbours'][:neighbour_limit]:
+                    n_vectors.append(model.get_input_embeddings().weight[nid].detach().float().cpu().numpy())
+                    n_labels.append(ntoken); n_scores.append(nscore)
+                n_coords=PCA(n_components=3).fit_transform(np.asarray(n_vectors))
+                n_frame=pd.DataFrame(n_coords,columns=['PC1','PC2','PC3'])
+                n_frame['Token']=n_labels; n_frame['Cosine similarity']=n_scores
+                n_frame['Role']=['Selected word']+['Nearest neighbour']*len(src['neighbours'][:neighbour_limit])
+                n_fig=px.scatter_3d(n_frame,x='PC1',y='PC2',z='PC3',color='Role',size='Cosine similarity',text='Token',hover_data=['Token','Cosine similarity'],title=f'{source_word}: nearest {neighbour_limit} vocabulary vectors')
+                st.plotly_chart(n_fig,use_container_width=True)
+            st.markdown('**How this word changes through Gemma’s transformer layers**')
+            context_word=st.text_input('Word to trace in the test prompt',source_word,key='layer_trace_word')
+            if st.button('🧬 Trace contextual representation through every layer',key='trace_word_layers'):
+                try:
+                    with st.spinner('Capturing this word’s hidden state at every transformer layer…'):
+                        trace_tok,trace_model,trace_device=load_interpreter(hf_model,bool(os.getenv('HF_TOKEN')))
+                        positions,layer_vectors=capture_layerwise_word_representations(trace_tok,trace_model,trace_device,vocab_prompt,context_word)
+                        st.session_state['global_layer_trace']={'word':context_word,'positions':positions,'vectors':layer_vectors,'prompt':vocab_prompt}
+                    st.success(f'Traced {context_word} at {len(layer_vectors)} representation stages; token positions: {positions}.')
+                except Exception as e:
+                    st.error(f'Could not trace contextual representations: {e}')
+            if st.session_state.get('global_layer_trace'):
+                trace=st.session_state['global_layer_trace']
+                layer_vectors=trace['vectors']
+                if len(layer_vectors)>=3:
+                    layer_coords=PCA(n_components=3).fit_transform(layer_vectors)
+                    layer_frame=pd.DataFrame(layer_coords,columns=['PC1','PC2','PC3'])
+                    layer_frame['Layer']=[f'Embedding / layer {i}' for i in range(len(layer_vectors))]
+                    layer_frame['Index']=list(range(len(layer_vectors)))
+                    layer_fig=px.line_3d(layer_frame,x='PC1',y='PC2',z='PC3',markers=True,text='Layer',hover_data=['Index'],title=f'Contextual trajectory of “{trace["word"]}” through Gemma')
+                    st.plotly_chart(layer_fig,use_container_width=True)
+                # Compare each contextual state to the original vocabulary embedding table.
+                st.markdown('**Nearest vocabulary tokens to this contextual representation at each layer**')
+                trace_tok,trace_model,trace_device=load_interpreter(hf_model,bool(os.getenv('HF_TOKEN')))
+                emb=trace_model.get_input_embeddings().weight.detach().float()
+                trace_rows=[]
+                import torch
+                for li,vector in enumerate(trace['vectors']):
+                    q=torch.tensor(vector,dtype=torch.float32,device=emb.device)
+                    q=torch.nn.functional.normalize(q.unsqueeze(0),dim=-1)
+                    best_scores=torch.empty(0); best_ids=torch.empty(0,dtype=torch.long)
+                    for start in range(0,emb.shape[0],8192):
+                        chunk=emb[start:start+8192]
+                        scores=(torch.nn.functional.normalize(chunk,dim=-1)@q.T).squeeze(-1).cpu()
+                        ids=torch.arange(start,start+len(scores))
+                        best_scores=torch.cat([best_scores,scores]); best_ids=torch.cat([best_ids,ids])
+                        if len(best_scores)>10:
+                            best_scores,order=torch.topk(best_scores,10); best_ids=best_ids[order]
+                    vals,order=torch.topk(best_scores,min(5,len(best_scores)))
+                    for rank,(score,idx) in enumerate(zip(vals.tolist(),best_ids[order].tolist()),1):
+                        trace_rows.append({'Layer':li,'Rank':rank,'Nearest token':trace_tok.convert_ids_to_tokens(int(idx)),'Cosine similarity':round(score,4)})
+                st.dataframe(pd.DataFrame(trace_rows),use_container_width=True,hide_index=True)
+                st.caption('This compares contextual hidden states with the input-embedding vocabulary table. It is an exploratory geometric probe, not a literal decoder of the model’s thoughts.')
             st.markdown('**Preset experiments and manual global embedding edits**')
             st.caption('Presets change the actual input embedding for the vocabulary token, wherever that token ID occurs. They are temporary for this generation.')
             preset_mode=st.selectbox('Choose a preset experiment',[
