@@ -410,6 +410,7 @@ with token3d_tab:
                 with st.spinner('Running baseline and token-intervened generations…'):
                     tok,model,device=load_interpreter(hf_model,bool(os.getenv('HF_TOKEN')))
                     baseline=generate_model_text(tok,model,device,token_prompt)
+                    import torch
                     changed=generate_with_token_displacement(tok,model,device,token_prompt,data['layer'],token_index,torch.tensor(delta_np))
                 st.session_state['token3d_output']={'baseline':baseline,'changed':changed,'token':display_tokens[token_index],'index':token_index,'layer':data['layer'],'delta':float(np.linalg.norm(delta_np))}
             except Exception as e:
