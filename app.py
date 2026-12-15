@@ -218,6 +218,49 @@ def find_word_positions(tok, text, word):
         raise ValueError(f'No tokenizer positions matched “{word}”.')
     return encoded,positions
 
+def learn_contrastive_word_directions(tok,model,device,positive_examples,negative_examples,word):
+    import torch
+    def capture(text):
+        formatted=format_model_prompt(tok,text)
+        encoded,positions=find_word_positions(tok,formatted,word)
+        batch={k:v.to(device) for k,v in encoded.items()}
+        with torch.no_grad():
+            out=model(**batch,output_hidden_states=True,use_cache=False,return_dict=True)
+        return torch.stack([state[0,positions,:].float().mean(dim=0).cpu() for state in out.hidden_states[1:]])
+    pos=torch.stack([capture(x) for x in positive_examples]).mean(dim=0)
+    neg=torch.stack([capture(x) for x in negative_examples]).mean(dim=0)
+    directions=pos-neg
+    directions=directions/torch.linalg.vector_norm(directions,dim=-1,keepdim=True).clamp_min(1e-8)
+    return directions.numpy(),len(transformer_layers(model))
+
+def generate_with_layerwise_steering(tok,model,device,prompt,word,directions,layers,strength,scope='word'):
+    import torch
+    formatted=format_model_prompt(tok,prompt)
+    encoded,positions=find_word_positions(tok,formatted,word)
+    batch={k:v.to(device) for k,v in encoded.items()}
+    handles=[]
+    def make_hook(direction):
+        def hook(_module,_inputs,output):
+            hidden=output[0] if isinstance(output,tuple) else output
+            changed=hidden.clone()
+            delta=torch.as_tensor(direction,device=hidden.device,dtype=hidden.dtype)*float(strength)
+            if scope=='word':
+                valid=[p for p in positions if p<changed.shape[1]]
+                if valid: changed[:,valid,:]+=delta.view(1,1,-1)
+            else:
+                changed[:,:batch['input_ids'].shape[1],:]+=delta.view(1,1,-1)
+            return (changed,)+output[1:] if isinstance(output,tuple) else changed
+        return hook
+    try:
+        blocks=transformer_layers(model)
+        for layer_index in layers:
+            handles.append(blocks[layer_index].register_forward_hook(make_hook(directions[layer_index])))
+        with torch.no_grad():
+            generated=model.generate(**batch,max_new_tokens=120,do_sample=False,use_cache=False)
+        return tok.decode(generated[0,batch['input_ids'].shape[1]:],skip_special_tokens=True).strip()
+    finally:
+        for handle in handles: handle.remove()
+
 def capture_context_trajectory(tok,model,device,text,word):
     import torch
     formatted=format_model_prompt(tok,text)
