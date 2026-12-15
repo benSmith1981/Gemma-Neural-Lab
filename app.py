@@ -96,25 +96,22 @@ def capture_prompt_space(prompt, model_id, layer_index):
     tokens = tok.convert_ids_to_tokens(token_ids)
     return tok, model, device, tokens, vectors
 
-def generate_with_token_displacement(tok, model, device, prompt, layer_index, token_indices, delta, max_new_tokens=100):
+def generate_with_token_edits(tok, model, device, prompt, layer_index, edits, max_new_tokens=100):
     import torch
     formatted = format_model_prompt(tok, prompt)
     inputs = tok(formatted, return_tensors='pt', truncation=True, max_length=256).to(device)
-    positions = sorted(set(int(i) for i in token_indices if 0 <= int(i) < inputs['input_ids'].shape[1]))
-    if not positions:
-        raise ValueError('No valid prompt token positions were selected.')
+    valid_edits = {int(pos): delta for pos, delta in edits.items() if 0 <= int(pos) < inputs['input_ids'].shape[1]}
+    if not valid_edits:
+        raise ValueError('No valid token edits were supplied.')
     module = transformer_layers(model)[layer_index]
-    def move_tokens(_module, _inputs, output):
+    def edit_tokens(_module, _inputs, output):
         hidden = output[0] if isinstance(output, tuple) else output
-        valid = [i for i in positions if i < hidden.shape[1]]
-        if not valid:
-            return output
         changed = hidden.clone()
-        change = delta.to(device=hidden.device, dtype=hidden.dtype)
-        for position in valid:
-            changed[:, position, :] += change
+        for position, delta in valid_edits.items():
+            if position < changed.shape[1]:
+                changed[:, position, :] += delta.to(device=hidden.device, dtype=hidden.dtype)
         return (changed,) + output[1:] if isinstance(output, tuple) else changed
-    handle = module.register_forward_hook(move_tokens)
+    handle = module.register_forward_hook(edit_tokens)
     try:
         with torch.no_grad():
             generated = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False, use_cache=False)
@@ -367,14 +364,14 @@ with steering_tab:
 
 
 with token3d_tab:
-    st.subheader('Move multiple token representations in 3D')
-    st.write('Select one or many tokens, then move their activation vectors together in a controlled direction. The 3D axes are standardised so slider values are meaningful relative movements, not raw activation magnitudes.')
-    st.warning('This is an approximate intervention in the three PCA directions at one layer. It changes selected token activations for one generation only; it does not rewrite Gemma weights or its vocabulary embeddings.')
-    token_prompt=st.text_area('Prompt to investigate','A fisherman sat on the bank of the river. Explain what the bank means in this sentence.',height=90,key='token3d_prompt')
+    st.subheader('Word association & 3D representation editor')
+    st.write('Choose individual token occurrences and pull each one towards another token representation, or give it its own independent 3D displacement. You can edit many tokens in the same experiment.')
+    st.warning('These are temporary interventions on contextual token activations at one transformer layer. The graph is a 3D PCA projection of a much larger space; edits approximate movement along those three PCA directions. This does not rewrite the model weights or permanently change word meanings.')
+    token_prompt=st.text_area('Sentence or prompt to investigate','The fisherman sat on the bank of the river. Explain what the bank means in this sentence.',height=90,key='token3d_prompt')
     token_layer=st.number_input('Transformer layer to inspect',min_value=0,max_value=63,value=12,step=1,key='token3d_layer')
-    if st.button('🔍 Capture token positions',type='primary',key='capture_3d_tokens'):
+    if st.button('🔍 Capture word representations',type='primary',key='capture_3d_tokens'):
         try:
-            with st.spinner('Capturing token activations and calculating a stable 3D projection…'):
+            with st.spinner('Capturing contextual token activations and building the 3D projection…'):
                 tok,model,device,tokens,vectors=capture_prompt_space(token_prompt,hf_model,int(token_layer))
                 if len(tokens)<4: raise ValueError('Prompt produced too few tokens.')
                 pca=PCA(n_components=3)
@@ -383,68 +380,63 @@ with token3d_tab:
                 coords=raw_coords/coord_scale
                 display_tokens=safe_tokens(tokens)
                 st.session_state['token3d']={'tokens':tokens,'vectors':vectors,'coords':coords,'raw_coords':raw_coords,'coord_scale':coord_scale,'pca':pca,'prompt':token_prompt,'layer':int(token_layer)}
-            st.success(f'Captured {len(tokens)} tokens at layer {int(token_layer)}. The graph now uses standard-deviation units.')
+            st.success(f'Captured {len(tokens)} token positions at layer {int(token_layer)}.')
         except Exception as e:
-            st.error(f'Could not capture 3D token space: {e}')
+            st.error(f'Could not capture token representations: {e}')
     if st.session_state.get('token3d'):
         data=st.session_state['token3d']
         display_tokens=safe_tokens(data['tokens'])
         labels=[f'{i}: {token}' for i,token in enumerate(display_tokens)]
-        bank_matches=[i for i,t in enumerate(display_tokens) if 'bank' in t.lower()]
-        default_selection=bank_matches if bank_matches else ([i for i,t in enumerate(display_tokens) if not t.startswith('<')][-1:])
-        selected_labels=st.multiselect('Select any number of token positions to move',labels,default=[labels[i] for i in default_selection],key='token3d_multi')
+        st.markdown('**Choose which token occurrences to edit**')
+        selected_labels=st.multiselect('Tokens to manipulate (select several)',labels,key='token3d_multi')
         selected_indices=[labels.index(label) for label in selected_labels]
-        if not selected_indices:
-            st.info('Select at least one token position to manipulate.')
-        else:
-            st.markdown('**Move all selected tokens together**')
-            st.caption('Values are measured in standard deviations of the token cloud. Zero leaves the representation unchanged. Small changes such as 0.1–0.5 are a sensible starting point.')
-            sx,sy,sz=st.columns(3)
-            with sx: dx=st.slider('Move along PC1',-3.0,3.0,0.0,0.05,key='token3d_dx')
-            with sy: dy=st.slider('Move along PC2',-3.0,3.0,0.0,0.05,key='token3d_dy')
-            with sz: dz=st.slider('Move along PC3',-3.0,3.0,0.0,0.05,key='token3d_dz')
-            shift=np.array([dx,dy,dz],dtype=np.float32)
-            moved_coords=data['coords'].copy()
-            moved_coords[selected_indices]+=shift
-            frame=pd.DataFrame(data['coords'],columns=['PC1','PC2','PC3'])
-            frame['Token']=display_tokens
-            frame['Selection']=['Selected' if i in selected_indices else 'Other tokens' for i in range(len(display_tokens))]
-            frame.loc[selected_indices,['PC1','PC2','PC3']]=moved_coords[selected_indices]
-            fig=px.scatter_3d(frame,x='PC1',y='PC2',z='PC3',color='Selection',text='Token',hover_data=['Token'],title='Token activation space · selected representations moved')
-            fig.update_traces(marker=dict(size=6))
-            st.plotly_chart(fig,use_container_width=True)
-            st.caption('The original cloud is in standard-deviation units. Selected tokens move together; unselected tokens remain fixed.')
-            # Convert the 3D displacement back to an approximate hidden-state displacement.
-            delta_raw=data['pca'].components_.T @ (shift*data['coord_scale'])
-            delta_norm=float(np.linalg.norm(delta_raw))
-            st.metric('Hidden-state change per selected token',f'{delta_norm:.4f}')
-            st.metric('Number of token positions being changed',len(selected_indices))
-            target_labels=[label for i,label in enumerate(labels) if i not in selected_indices]
-            target_label=st.selectbox('Optional: move towards another token instead', ['No target']+target_labels,key='token3d_target')
-            if target_label!='No target':
-                target_index=labels.index(target_label)
-                target_delta=(data['coords'][target_index]-data['coords'][selected_indices].mean(axis=0))*0.25
-                target_shift=target_delta
-                target_raw=data['pca'].components_.T @ (target_shift*data['coord_scale'])
-                st.caption(f'Move selected tokens 25% of the way towards {display_tokens[target_index]} in the displayed 3D space.')
-                delta_raw=target_raw
-                moved_coords=data['coords'].copy()
-                moved_coords[selected_indices]+=target_shift
-                frame.loc[selected_indices,['PC1','PC2','PC3']]=moved_coords[selected_indices]
-                fig=px.scatter_3d(frame,x='PC1',y='PC2',z='PC3',color='Selection',text='Token',hover_data=['Token'],title=f'Tokens moved towards {display_tokens[target_index]}')
-                fig.update_traces(marker=dict(size=6))
-                st.plotly_chart(fig,use_container_width=True)
-                delta_norm=float(np.linalg.norm(delta_raw))
-            if st.button('▶ Generate with moved token representations',type='primary',key='apply_token_move'):
+        frame=pd.DataFrame(data['coords'],columns=['PC1','PC2','PC3'])
+        frame['Token']=display_tokens
+        frame['Status']='Unchanged'
+        edit_vectors={}
+        edit_summary=[]
+        if selected_indices:
+            st.markdown('**Configure each selected token independently**')
+            st.caption('For each selected token, choose a different target token and an association strength. Positive strength pulls its activation towards the target; negative strength pushes it away.')
+            for idx in selected_indices:
+                with st.expander(f'Edit {labels[idx]}',expanded=True):
+                    other_labels=[label for j,label in enumerate(labels) if j!=idx]
+                    target_label=st.selectbox('Associate this token with', ['No association']+other_labels,key=f't3_target_{idx}')
+                    mode=st.radio('Edit type',['Associate towards target','Independent movement'],horizontal=True,key=f't3_mode_{idx}')
+                    if mode=='Associate towards target' and target_label!='No association':
+                        target_idx=labels.index(target_label)
+                        strength=st.slider('Association strength',-1.0,2.0,0.5,0.05,key=f't3_strength_{idx}')
+                        shift=(data['coords'][target_idx]-data['coords'][idx])*strength
+                    else:
+                        st.caption('Move this token independently in the projected space.')
+                        ux,uy,uz=st.columns(3)
+                        with ux: mx=st.slider('PC1 offset',-2.0,2.0,0.0,0.05,key=f't3_mx_{idx}')
+                        with uy: my=st.slider('PC2 offset',-2.0,2.0,0.0,0.05,key=f't3_my_{idx}')
+                        with uz: mz=st.slider('PC3 offset',-2.0,2.0,0.0,0.05,key=f't3_mz_{idx}')
+                        shift=np.array([mx,my,mz],dtype=np.float32)
+                    edit_vectors[idx]=data['pca'].components_.T @ (shift*data['coord_scale'])
+                    frame.loc[idx,['PC1','PC2','PC3']]=data['coords'][idx]+shift
+                    frame.loc[idx,'Status']='Edited'
+                    edit_summary.append({'token':display_tokens[idx],'target':target_label if mode=='Associate towards target' else 'Independent offset','strength_or_shift':float(np.linalg.norm(shift))})
+        frame['Label']=frame.apply(lambda r:f"{r['Token']} · {r['Status']}",axis=1)
+        fig=px.scatter_3d(frame,x='PC1',y='PC2',z='PC3',color='Status',text='Token',hover_data=['Token','Status'],title='Contextual token representations · individual edits')
+        fig.update_traces(marker=dict(size=6))
+        st.plotly_chart(fig,use_container_width=True)
+        st.caption('Each dot is a token occurrence in this prompt, not a universal word embedding. Repeated words can have different contextual representations.')
+        if edit_vectors:
+            st.markdown('**Intervention summary**')
+            st.dataframe(pd.DataFrame(edit_summary),use_container_width=True,hide_index=True)
+            if st.button('▶ Generate with edited representations',type='primary',key='apply_token_move'):
                 try:
-                    with st.spinner('Running baseline and multi-token-intervened generations…'):
+                    with st.spinner('Running baseline and individually edited generations…'):
                         tok,model,device=load_interpreter(hf_model,bool(os.getenv('HF_TOKEN')))
                         baseline=generate_model_text(tok,model,device,token_prompt)
                         import torch
-                        changed=generate_with_token_displacement(tok,model,device,token_prompt,data['layer'],selected_indices,torch.tensor(delta_raw,dtype=torch.float32))
-                    st.session_state['token3d_output']={'baseline':baseline,'changed':changed,'tokens':[display_tokens[i] for i in selected_indices],'indices':selected_indices,'layer':data['layer'],'delta':delta_norm}
+                        tensor_edits={idx:torch.tensor(delta,dtype=torch.float32) for idx,delta in edit_vectors.items()}
+                        changed=generate_with_token_edits(tok,model,device,token_prompt,data['layer'],tensor_edits)
+                    st.session_state['token3d_output']={'baseline':baseline,'changed':changed,'edits':edit_summary,'layer':data['layer']}
                 except Exception as e:
-                    st.error(f'Could not generate with the moved tokens: {e}')
+                    st.error(f'Could not generate with edited representations: {e}')
         if st.session_state.get('token3d_output'):
             out=st.session_state['token3d_output']
             left,right=st.columns(2)
@@ -452,9 +444,9 @@ with token3d_tab:
                 st.markdown('**Original model output**')
                 st.write(out['baseline'])
             with right:
-                st.markdown('**Output after moving token representations**')
+                st.markdown('**Output after editing token representations**')
                 st.write(out['changed'])
-            st.caption(f"Intervened on {len(out['indices'])} token positions ({', '.join(out['tokens'])}) at layer {out['layer']}. Per-token hidden-state displacement: {out['delta']:.4f}.")
+            st.caption(f"Applied {len(out['edits'])} individual token edits at layer {out['layer']}. Compare across multiple prompts and layers before drawing conclusions.")
 
 with guide_tab:
     st.subheader('What this lab actually measures')
