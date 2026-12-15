@@ -387,15 +387,66 @@ with token3d_tab:
         data=st.session_state['token3d']
         display_tokens=safe_tokens(data['tokens'])
         labels=[f'{i}: {token}' for i,token in enumerate(display_tokens)]
-        st.markdown('**Choose which token occurrences to edit**')
-        selected_labels=st.multiselect('Tokens to manipulate (select several)',labels,key='token3d_multi')
-        selected_indices=[labels.index(label) for label in selected_labels]
+        st.markdown('**Choose an experiment or edit tokens manually**')
+        preset=st.selectbox('Preset movement experiment',[
+            'Manual editing',
+            'Disambiguation: question occurrence of bank → river',
+            'Override: first bank occurrence → money',
+            'Swap: first bank → money; second bank → river',
+            'Context shift: fisherman → investor',
+            'Contrast: river → money'
+        ],key='token3d_preset')
+        def find_token_occurrences(term):
+            found=[]
+            for i,t in enumerate(display_tokens):
+                clean=re.sub(r'[^a-zA-Z]+','',str(t).replace('␠','').lower())
+                if clean==term.lower():
+                    found.append(i)
+            return found
+        preset_edits={}
+        preset_summary=[]
+        if preset!='Manual editing':
+            bank_positions=find_token_occurrences('bank')
+            river_positions=find_token_occurrences('river')
+            money_positions=find_token_occurrences('money')
+            fisherman_positions=find_token_occurrences('fisherman')
+            investor_positions=find_token_occurrences('investor')
+            def add_preset(source_idx,target_idx,strength,label):
+                shift=(data['coords'][target_idx]-data['coords'][source_idx])*strength
+                preset_edits[source_idx]=data['pca'].components_.T @ (shift*data['coord_scale'])
+                preset_summary.append({'token':display_tokens[source_idx],'target':display_tokens[target_idx],'strength':strength,'experiment':label})
+            try:
+                if preset.startswith('Disambiguation'):
+                    if len(bank_positions)<2 or not river_positions: raise ValueError('This preset needs two occurrences of “bank” and at least one “river”.')
+                    add_preset(bank_positions[1],river_positions[0],0.65,'Question bank towards river')
+                elif preset.startswith('Override'):
+                    if not bank_positions or not money_positions: raise ValueError('This preset needs “bank” and “money” in the prompt.')
+                    add_preset(bank_positions[0],money_positions[0],0.75,'First bank towards money')
+                elif preset.startswith('Swap'):
+                    if len(bank_positions)<2 or not money_positions or not river_positions: raise ValueError('This preset needs two “bank” occurrences plus “money” and “river”.')
+                    add_preset(bank_positions[0],money_positions[0],0.75,'First bank towards money')
+                    add_preset(bank_positions[1],river_positions[0],0.75,'Second bank towards river')
+                elif preset.startswith('Context shift'):
+                    if not fisherman_positions or not investor_positions: raise ValueError('This preset needs “fisherman” and “investor” in the prompt.')
+                    add_preset(fisherman_positions[0],investor_positions[0],0.6,'Fisherman towards investor')
+                elif preset.startswith('Contrast'):
+                    if not river_positions or not money_positions: raise ValueError('This preset needs “river” and “money” in the prompt.')
+                    add_preset(river_positions[0],money_positions[0],0.8,'River towards money')
+            except ValueError as e:
+                st.warning(str(e))
+            selected_indices=list(preset_edits)
+            edit_vectors=preset_edits.copy()
+            edit_summary=preset_summary.copy()
+            st.caption('Preset edits are automatically applied to the matching token occurrences. The prompt must contain the words named by the preset.')
+        else:
+            selected_labels=st.multiselect('Tokens to manipulate (select several)',labels,key='token3d_multi')
+            selected_indices=[labels.index(label) for label in selected_labels]
+            edit_vectors={}
+            edit_summary=[]
         frame=pd.DataFrame(data['coords'],columns=['PC1','PC2','PC3'])
         frame['Token']=display_tokens
         frame['Status']='Unchanged'
-        edit_vectors={}
-        edit_summary=[]
-        if selected_indices:
+        if preset=='Manual editing' and selected_indices:
             st.markdown('**Configure each selected token independently**')
             st.caption('For each selected token, choose a different target token and an association strength. Positive strength pulls its activation towards the target; negative strength pushes it away.')
             for idx in selected_indices:
@@ -424,6 +475,8 @@ with token3d_tab:
         st.plotly_chart(fig,use_container_width=True)
         st.caption('Each dot is a token occurrence in this prompt, not a universal word embedding. Repeated words can have different contextual representations.')
         if edit_vectors:
+            for edited_index in edit_vectors:
+                frame.loc[edited_index,'Status']='Edited'
             st.markdown('**Intervention summary**')
             st.dataframe(pd.DataFrame(edit_summary),use_container_width=True,hide_index=True)
             if st.button('▶ Generate with edited representations',type='primary',key='apply_token_move'):
