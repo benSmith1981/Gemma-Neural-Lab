@@ -124,6 +124,48 @@ def run_financial_bank_override(prompt, reference_text, model_id, layer_index, s
     changed = generate_with_token_edits(tok, model, device, prompt, layer_index, {token_position: direction * float(strength)}, max_new_tokens=max_new_tokens)
     return baseline, changed, token_position, float(torch.linalg.vector_norm(direction).item()), count
 
+
+def get_global_token_id(tok, word):
+    ids = tok.encode(word, add_special_tokens=False)
+    if len(ids) != 1:
+        return None, ids
+    return int(ids[0]), ids
+
+def nearest_vocab_tokens(tok, model, word, top_k=12):
+    import torch
+    token_id, ids = get_global_token_id(tok, word)
+    if token_id is None:
+        return None, ids, []
+    weight = model.get_input_embeddings().weight.detach().float()
+    query = torch.nn.functional.normalize(weight[token_id:token_id+1], dim=-1)
+    all_norm = torch.nn.functional.normalize(weight, dim=-1)
+    scores = (query @ all_norm.T).squeeze(0)
+    values, indices = torch.topk(scores, k=min(top_k+1, scores.numel()))
+    results=[]
+    for score, idx in zip(values.tolist(), indices.tolist()):
+        if idx == token_id: continue
+        results.append((int(idx), tok.convert_ids_to_tokens(int(idx)), float(score)))
+    return token_id, ids, results
+
+def generate_with_global_embedding_edits(tok, model, device, prompt, edits, max_new_tokens=120):
+    import torch
+    inputs = tok(format_model_prompt(tok, prompt), return_tensors='pt', truncation=True, max_length=256).to(device)
+    embedding = model.get_input_embeddings()
+    def edit_embedding(_module, module_inputs, output):
+        input_ids = module_inputs[0]
+        changed = output.clone()
+        for source_id, delta in edits.items():
+            mask = (input_ids == int(source_id)).unsqueeze(-1)
+            changed = changed + mask.to(changed.dtype) * delta.to(device=changed.device, dtype=changed.dtype).view(1,1,-1)
+        return changed
+    handle = embedding.register_forward_hook(edit_embedding)
+    try:
+        with torch.no_grad():
+            generated = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False, use_cache=False)
+        return tok.decode(generated[0, inputs['input_ids'].shape[1]:], skip_special_tokens=True).strip()
+    finally:
+        handle.remove()
+
 def generate_with_token_edits(tok, model, device, prompt, layer_index, edits, max_new_tokens=100):
     import torch
     formatted = format_model_prompt(tok, prompt)
@@ -196,7 +238,7 @@ with st.sidebar:
     hf_model = st.text_input('Hugging Face model ID', DEFAULT_HF_MODEL, help='Gemma downloads may require accepting Google’s licence on Hugging Face and setting HF_TOKEN.')
     st.caption('Ollama generates agent replies. Transformers loads corresponding Hugging Face weights to inspect hidden states.')
 
-agents_tab, compare_tab, network_tab, vector_tab, steering_tab, token3d_tab, guide_tab = st.tabs(['🤖 Agent experiment', '🔬 Compare words & questions', '🕸️ Neural activity explorer', '🌌 Vector space explorer', '🧪 Feature steering lab', '🧊 3D token manipulation', '📘 How to interpret this'])
+agents_tab, compare_tab, network_tab, vector_tab, steering_tab, token3d_tab, global_vocab_tab, guide_tab = st.tabs(['🤖 Agent experiment', '🔬 Compare words & questions', '🕸️ Neural activity explorer', '🌌 Vector space explorer', '🧪 Feature steering lab', '🧊 3D token manipulation', '🌐 Global vocabulary space', '📘 How to interpret this'])
 
 with agents_tab:
     st.subheader('Watch agents reason together')
@@ -558,6 +600,74 @@ with token3d_tab:
                 st.markdown('**Output after editing token representations**')
                 st.write(out['changed'])
             st.caption(f"Applied {len(out['edits'])} individual token edits at layer {out['layer']}. Compare across multiple prompts and layers before drawing conclusions.")
+
+
+with global_vocab_tab:
+    st.subheader('Global vocabulary space · change word associations')
+    st.write('Explore the model’s actual input-token embedding table. These are global vocabulary vectors, shared wherever a token occurs. Move selected tokens towards other vocabulary tokens and test the effect on a complete prompt.')
+    st.warning('This edits input embeddings temporarily in memory for one generation. It does not permanently rewrite the model. Many words are split into multiple tokenizer pieces; this first version only applies edits to words represented by a single token, and reports multi-token words rather than silently editing the wrong thing.')
+    vocab_words=st.text_input('Words to explore (comma-separated)','bank, money, finance, investment, river, fisherman, water, account',key='global_vocab_words')
+    vocab_prompt=st.text_area('Prompt to test','The fisherman sat on the bank of the river. Explain what the bank means in this sentence.',height=90,key='global_vocab_prompt')
+    vocab_targets=[w.strip() for w in vocab_words.split(',') if w.strip()]
+    if st.button('🌐 Load global word representations',type='primary',key='load_global_vocab'):
+        try:
+            with st.spinner('Reading Gemma vocabulary embeddings and finding nearest neighbours…'):
+                tok,model,device=load_interpreter(hf_model,bool(os.getenv('HF_TOKEN')))
+                records=[]; word_data={}
+                for word in vocab_targets:
+                    token_id, pieces, neighbours=nearest_vocab_tokens(tok,model,word,10)
+                    if token_id is None:
+                        records.append({'Word':word,'Token pieces':str(tok.convert_ids_to_tokens(pieces)),'Status':'Multiple tokens; edit unavailable in this version'})
+                    else:
+                        vector=model.get_input_embeddings().weight[token_id].detach().float().cpu().numpy()
+                        word_data[word]={'id':token_id,'vector':vector,'neighbours':neighbours}
+                        records.append({'Word':word,'Token':tok.convert_ids_to_tokens(token_id),'Token ID':token_id,'Status':'Editable'})
+                st.session_state['global_vocab_data']={'words':word_data,'records':records,'model_id':hf_model}
+            st.success(f'Loaded {len(word_data)} editable single-token words from the model vocabulary.')
+        except Exception as e:
+            st.error(f'Could not inspect global vocabulary embeddings: {e}')
+    if st.session_state.get('global_vocab_data'):
+        gd=st.session_state['global_vocab_data']
+        st.dataframe(pd.DataFrame(gd['records']),use_container_width=True,hide_index=True)
+        if gd['words']:
+            st.markdown('**Nearest neighbours in Gemma’s original input-embedding space**')
+            source_word=st.selectbox('Choose a word to inspect',list(gd['words']),key='global_vocab_source')
+            src=gd['words'][source_word]
+            st.dataframe(pd.DataFrame([{'Token':t,'Cosine similarity':round(score,4)} for _,t,score in src['neighbours']]),use_container_width=True,hide_index=True)
+            st.markdown('**Build global embedding edits**')
+            st.caption('Each source token is edited everywhere it appears in the prompt and during generated tokens. The target can be another word from the vocabulary list.')
+            edit_words=st.multiselect('Words whose global embeddings to move',list(gd['words']),default=[source_word],key='global_vocab_edit_words')
+            global_edits={}; edit_rows=[]
+            for word in edit_words:
+                with st.expander(f'Edit global token: {word}',expanded=True):
+                    target=st.selectbox(f'Move {word} towards', ['(choose target)']+[w for w in gd['words'] if w!=word],key=f'gv_target_{word}')
+                    strength=st.slider(f'Association strength for {word}',-1.0,2.0,0.75,0.05,key=f'gv_strength_{word}')
+                    if target!='(choose target)':
+                        delta=(gd['words'][target]['vector']-gd['words'][word]['vector'])*strength
+                        import torch
+                        global_edits[gd['words'][word]['id']]=torch.tensor(delta,dtype=torch.float32)
+                        edit_rows.append({'Source':word,'Target':target,'Strength':strength,'Vector change L2':float(np.linalg.norm(delta))})
+            if global_edits:
+                st.dataframe(pd.DataFrame(edit_rows),use_container_width=True,hide_index=True)
+                if st.button('▶ Generate with globally edited word embeddings',type='primary',key='run_global_vocab'):
+                    try:
+                        with st.spinner('Generating baseline and globally edited answers…'):
+                            tok,model,device=load_interpreter(hf_model,bool(os.getenv('HF_TOKEN')))
+                            baseline=generate_model_text(tok,model,device,vocab_prompt)
+                            changed=generate_with_global_embedding_edits(tok,model,device,vocab_prompt,global_edits)
+                        st.session_state['global_vocab_output']={'baseline':baseline,'changed':changed,'edits':edit_rows}
+                    except Exception as e:
+                        st.error(f'Global embedding intervention failed: {e}')
+            if st.session_state.get('global_vocab_output'):
+                result=st.session_state['global_vocab_output']
+                left,right=st.columns(2)
+                with left:
+                    st.markdown('**Original Gemma output**')
+                    st.write(result['baseline'])
+                with right:
+                    st.markdown('**Output with global vocabulary edits**')
+                    st.write(result['changed'])
+                st.caption('The edited input embedding is applied to every matching token ID in the prompt and generated sequence. Later transformer layers still contextualise the token, so an output change is an experimental result, not a guaranteed semantic replacement.')
 
 with guide_tab:
     st.subheader('What this lab actually measures')
