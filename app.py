@@ -233,33 +233,51 @@ def learn_contrastive_word_directions(tok,model,device,positive_examples,negativ
     directions=directions/torch.linalg.vector_norm(directions,dim=-1,keepdim=True).clamp_min(1e-8)
     return directions.numpy(),len(transformer_layers(model))
 
-def generate_with_layerwise_steering(tok,model,device,prompt,word,directions,layers,strength,scope='word'):
+def generate_with_layerwise_steering(tok,model,device,prompt,word,directions,layers,strength,scope='word',relative=True):
     import torch
     formatted=format_model_prompt(tok,prompt)
     encoded,positions=find_word_positions(tok,formatted,word)
     batch={k:v.to(device) for k,v in encoded.items()}
     handles=[]
-    def make_hook(direction):
+    diagnostics={}
+    def make_hook(layer_index,direction):
         def hook(_module,_inputs,output):
             hidden=output[0] if isinstance(output,tuple) else output
             changed=hidden.clone()
-            delta=torch.as_tensor(direction,device=hidden.device,dtype=hidden.dtype)*float(strength)
+            valid=[p for p in positions if p<changed.shape[1]]
             if scope=='word':
-                valid=[p for p in positions if p<changed.shape[1]]
-                if valid: changed[:,valid,:]+=delta.view(1,1,-1)
+                selected=valid
             else:
-                changed[:,:batch['input_ids'].shape[1],:]+=delta.view(1,1,-1)
+                selected=list(range(min(batch['input_ids'].shape[1],changed.shape[1])))
+            if selected:
+                before=hidden[0,selected,:].float()
+                direction_tensor=torch.as_tensor(direction,device=hidden.device,dtype=torch.float32)
+                if relative:
+                    scale=torch.linalg.vector_norm(before,dim=-1).mean()
+                    delta=direction_tensor*float(strength)*scale
+                else:
+                    delta=direction_tensor*float(strength)
+                changed[:,selected,:]+=delta.to(dtype=hidden.dtype).view(1,1,-1)
+                diagnostics[layer_index]={'activation_norm':float(torch.linalg.vector_norm(before,dim=-1).mean().cpu()),'delta_norm':float(torch.linalg.vector_norm(delta).cpu()),'relative_change':float((torch.linalg.vector_norm(delta)/(torch.linalg.vector_norm(before,dim=-1).mean()+1e-8)).cpu()),'positions':selected}
             return (changed,)+output[1:] if isinstance(output,tuple) else changed
         return hook
     try:
         blocks=transformer_layers(model)
         for layer_index in layers:
-            handles.append(blocks[layer_index].register_forward_hook(make_hook(directions[layer_index])))
+            handles.append(blocks[layer_index].register_forward_hook(make_hook(layer_index,directions[layer_index])))
         with torch.no_grad():
             generated=model.generate(**batch,max_new_tokens=120,do_sample=False,use_cache=False)
-        return tok.decode(generated[0,batch['input_ids'].shape[1]:],skip_special_tokens=True).strip()
+        answer=tok.decode(generated[0,batch['input_ids'].shape[1]:],skip_special_tokens=True).strip()
+        return answer,diagnostics
     finally:
         for handle in handles: handle.remove()
+
+def semantic_bias_score(text):
+    financial={'money','finance','financial','bank','banker','account','accounts','loan','loans','mortgage','investment','investments','credit','deposit','deposited','savings','capital','interest'}
+    river={'river','water','shore','shoreline','fisherman','fishermen','muddy','grassy','stream','lake','boat','flood','flooded','riverbank'}
+    words=set(re.findall(r"[a-z]+",text.lower()))
+    f=len(words & financial); r=len(words & river)
+    return {'financial_terms':f,'river_terms':r,'bias_score':(f-r)/(f+r) if f+r else 0.0}
 
 def capture_context_trajectory(tok,model,device,text,word):
     import torch
@@ -1112,9 +1130,9 @@ with semantic_lab_tab:
             lo,hi=st.slider('Transformer layer range',0,learned['layers']-1,(0,learned['layers']-1),key='sem_layer_range')
             chosen_layers=list(range(lo,hi+1))
         else: chosen_layers=list(range(learned['layers']))
-        strength=st.slider('Steering strength',-5.0,5.0,1.0,0.1,key='sem_strength')
+        strength=st.slider('Relative steering strength',-1.0,2.0,0.20,0.05,key='sem_strength',help='Scales the unit steering direction by this fraction of the selected activation norm. 0.20 means a displacement about 20% of the activation norm.')
         scope=st.radio('Apply direction to',['Only the selected word','Every prompt token'],horizontal=True,key='sem_scope')
-        st.caption('Start with only the selected word, one middle layer and strength 1.0. Negative strength reverses the learned direction.')
+        st.caption('Relative scaling adapts the intervention to the size of the activation. Positive values push towards financial examples; negative values push towards river examples.')
         eval_text=st.text_area('Evaluation sentences (one per line)','The fisherman sat on the bank of the river.\nThe aircraft entered a steep bank during its turn.\nThe customer deposited money at the bank.\nThe explorer approached the bank as the water rose.',height=120,key='sem_eval')
         eval_question=st.text_input('Question appended to every sentence',"What does the word 'bank' mean here? Explain briefly.",key='sem_question')
         if st.button('▶ Run original vs steered evaluation',type='primary',key='sem_run'):
@@ -1128,10 +1146,59 @@ with semantic_lab_tab:
                     for sentence in prompts:
                         prompt=sentence+'\n\n'+eval_question
                         baseline=generate_model_text(tok,model,device,prompt)
-                        steered=generate_with_layerwise_steering(tok,model,device,prompt,steer_word,learned['directions'],chosen_layers,strength,'word' if scope=='Only the selected word' else 'all')
-                        results.append({'sentence':sentence,'prompt':prompt,'baseline':baseline,'steered':steered})
+                        steered,diagnostics=generate_with_layerwise_steering(tok,model,device,prompt,steer_word,learned['directions'],chosen_layers,strength,'word' if scope=='Only the selected word' else 'all',relative=True)
+                        results.append({'sentence':sentence,'prompt':prompt,'baseline':baseline,'steered':steered,'diagnostics':diagnostics,'baseline_score':semantic_bias_score(baseline),'steered_score':semantic_bias_score(steered)})
                 st.session_state['semantic_results']={'results':results,'layers':chosen_layers,'strength':strength,'scope':scope,'word':steer_word,'positive_count':len(learned['positive']),'negative_count':len(learned['negative'])}
             except Exception as e: st.error(f'Steered evaluation failed: {e}')
+        st.markdown('**Diagnostic sweeps · find sensitive layers and strengths**')
+        sweep_sentence=st.selectbox('Sentence for diagnostic sweeps',[x.strip() for x in eval_text.splitlines() if x.strip()] or ['The fisherman sat on the bank of the river.'],key='sem_sweep_sentence')
+        sweep_strength=st.slider('Relative strength for layer sweep',0.0,1.0,0.20,0.05,key='sem_sweep_strength')
+        if st.button('🔎 Sweep every transformer layer',key='sem_layer_sweep'):
+            try:
+                with st.spinner('Testing the same prompt once at each transformer layer…'):
+                    tok,model,device=load_interpreter(hf_model,bool(os.getenv('HF_TOKEN')))
+                    prompt=sweep_sentence+'\\n\\n'+eval_question
+                    baseline=generate_model_text(tok,model,device,prompt)
+                    rows=[]
+                    for li in range(learned['layers']):
+                        answer,diag=generate_with_layerwise_steering(tok,model,device,prompt,steer_word,learned['directions'],[li],sweep_strength,'word',relative=True)
+                        score=semantic_bias_score(answer)
+                        d=diag.get(li,{})
+                        rows.append({'Layer':li,'Financial bias score':score['bias_score'],'Financial terms':score['financial_terms'],'River terms':score['river_terms'],'Activation norm':d.get('activation_norm',0),'Added vector norm':d.get('delta_norm',0),'Relative displacement':d.get('relative_change',0),'Answer':answer})
+                st.session_state['semantic_layer_sweep']={'baseline':baseline,'rows':rows,'sentence':sweep_sentence,'strength':sweep_strength}
+            except Exception as e: st.error(f'Layer sweep failed: {e}')
+        if st.session_state.get('semantic_layer_sweep'):
+            sweep=st.session_state['semantic_layer_sweep']
+            st.write('Baseline answer:',sweep['baseline'])
+            sweep_df=pd.DataFrame(sweep['rows'])
+            st.dataframe(sweep_df.drop(columns=['Answer']).round(4),use_container_width=True,hide_index=True)
+            st.line_chart(sweep_df.set_index('Layer')[['Financial bias score','Relative displacement']])
+            with st.expander('Answers produced at each layer'):
+                for row in sweep['rows']: st.write(f"Layer {row['Layer']}: {row['Answer']}")
+        strength_values=st.multiselect('Relative strengths to compare',[0.0,0.05,0.1,0.2,0.35,0.5,0.75,1.0,1.5,2.0],default=[0.0,0.1,0.2,0.5,1.0],key='sem_strength_values')
+        if st.button('📈 Sweep steering strengths at selected layer',key='sem_strength_sweep'):
+            try:
+                selected=chosen_layers[len(chosen_layers)//2]
+                with st.spinner('Testing each relative steering strength…'):
+                    tok,model,device=load_interpreter(hf_model,bool(os.getenv('HF_TOKEN')))
+                    prompt=sweep_sentence+'\\n\\n'+eval_question
+                    rows=[]
+                    for val in strength_values:
+                        answer,diag=generate_with_layerwise_steering(tok,model,device,prompt,steer_word,learned['directions'],[selected],val,'word',relative=True)
+                        score=semantic_bias_score(answer)
+                        d=diag.get(selected,{})
+                        rows.append({'Strength':val,'Financial bias score':score['bias_score'],'Financial terms':score['financial_terms'],'River terms':score['river_terms'],'Activation norm':d.get('activation_norm',0),'Added vector norm':d.get('delta_norm',0),'Relative displacement':d.get('relative_change',0),'Answer':answer})
+                st.session_state['semantic_strength_sweep']={'layer':selected,'rows':rows,'sentence':sweep_sentence}
+            except Exception as e: st.error(f'Strength sweep failed: {e}')
+        if st.session_state.get('semantic_strength_sweep'):
+            sweep=st.session_state['semantic_strength_sweep']
+            st.write(f"Strength sweep at layer {sweep['layer']}")
+            sweep_df=pd.DataFrame(sweep['rows'])
+            st.dataframe(sweep_df.drop(columns=['Answer']).round(4),use_container_width=True,hide_index=True)
+            st.line_chart(sweep_df.set_index('Strength')[['Financial bias score','Relative displacement']])
+            with st.expander('Answers at each strength'):
+                for row in sweep['rows']: st.write(f"Strength {row['Strength']}: {row['Answer']}")
+
         if st.session_state.get('semantic_results'):
             result=st.session_state['semantic_results']
             st.markdown('**Original versus steered answers**')
@@ -1143,7 +1210,15 @@ with semantic_lab_tab:
                         st.markdown('**Original answer**'); st.write(item['baseline'])
                     with right:
                         st.markdown('**Steered answer**'); st.write(item['steered'])
-            st.caption(f"Steering {result['word']} · layers {result['layers'][0]}–{result['layers'][-1]} · strength {result['strength']} · scope {result['scope']} · examples {result['positive_count']} financial / {result['negative_count']} river.")
+                    score_left,score_right=st.columns(2)
+                    with score_left:
+                        st.metric('Original financial-bias score',f"{item['baseline_score']['bias_score']:+.2f}")
+                    with score_right:
+                        st.metric('Steered financial-bias score',f"{item['steered_score']['bias_score']:+.2f}",delta=f"{item['steered_score']['bias_score']-item['baseline_score']['bias_score']:+.2f}")
+                    if item['diagnostics']:
+                        st.dataframe(pd.DataFrame([{'Layer':li,'Activation norm':d['activation_norm'],'Added vector norm':d['delta_norm'],'Relative displacement':d['relative_change'],'Token positions':str(d['positions'])} for li,d in item['diagnostics'].items()]),use_container_width=True,hide_index=True)
+            st.caption(f"Steering {result['word']} · layers {result['layers'][0]}–{result['layers'][-1]} · relative strength {result['strength']} · scope {result['scope']} · examples {result['positive_count']} financial / {result['negative_count']} river.")
+            st.caption('Bias score is a transparent keyword-count heuristic, not a semantic classifier: positive means more financial keywords than river keywords.')
             st.warning('An answer change shows causal influence on this generation, not proof that the model has permanently redefined the word. Compare the held-out contexts and negative strengths.')
 
 with guide_tab:
