@@ -693,21 +693,10 @@ with global_vocab_tab:
             def add_global_edit(source,target,delta,description):
                 import torch
                 source_info=gd['words'][source]
-                target_info=gd['words'][target] if target in gd['words'] else None
+                # Apply the requested semantic displacement to every detected
+                # boundary variant of the source token, not just its bare spelling.
                 for source_id in source_info['token_ids']:
-                    source_vector=source_info['variant_vectors'][source_id]
-                    if target_info:
-                        # Match boundary style where possible; otherwise use target's canonical vector.
-                        target_vector=target_info['vector']
-                        variant_surface=source_info['variant_tokens'][source_id]
-                        if variant_surface.startswith('▁') or variant_surface.startswith(' '):
-                            for target_id,target_surface in target_info['variant_tokens'].items():
-                                if target_surface.startswith('▁') or target_surface.startswith(' '):
-                                    target_vector=target_info['variant_vectors'][target_id]; break
-                        local_delta=(target_vector-source_vector)*preset_strength
-                    else:
-                        local_delta=delta
-                    global_edits[int(source_id)]=torch.tensor(local_delta,dtype=torch.float32)
+                    global_edits[int(source_id)]=torch.tensor(delta,dtype=torch.float32)
                 edit_rows.append({'Source':source,'Target / operation':target,'Token variants edited':len(source_info['token_ids']),'Strength':preset_strength,'Vector change L2':float(np.linalg.norm(delta)),'Experiment':description})
             if preset_mode!='Manual editing':
                 required=['bank','money']
