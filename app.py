@@ -174,7 +174,7 @@ with network_tab:
 
 with vector_tab:
     st.subheader('Explore Gemma text vectors in 3D')
-    st.write('Compare whole-text embeddings returned by Ollama. This is complementary to token-level hidden states; it is not the same measurement.')
+    st.write('Compare one vector per complete sentence. The lab uses Ollama embeddings when supported, or falls back to mean-pooled Gemma hidden states when Ollama returns HTTP 501.')
     st.caption('Uses Ollama /api/embed when supported. If Ollama returns HTTP 501, falls back to mean-pooled final-layer token states from the selected Hugging Face Gemma model.')
     default_texts=['The investor visited the bank.','The fisherman sat beside the bank.','The river flooded the bank.','The bank approved the loan.','The river flowed through the valley.','The dog chased the cat.','The cat chased the dog.','Python is used to train neural networks.','An algorithm sorts a list of numbers.','I feel happy and excited.','I feel sad and disappointed.','Gravity attracts objects with mass.']
     vector_input=st.text_area('One sentence per line','\n'.join(default_texts),height=230,key='vector_input')
