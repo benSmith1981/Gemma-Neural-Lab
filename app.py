@@ -1002,7 +1002,7 @@ with context_lab_tab:
         if target_context==donor_context:
             st.warning('Choose two different contexts for a meaningful transfer.')
         else:
-            available_layers=len(trajectories[target_context])-1
+            available_layers=max(0,len(trajectories[target_context])-2)
             intervention_layer=st.slider('Transformer layer for intervention',0,available_layers,min(available_layers//2,available_layers),1,key='ctx_intervention_layer')
             intervention_strength=st.slider('Transfer strength',0.0,2.0,1.0,0.05,key='ctx_intervention_strength')
             st.caption('0 = no change; 1 = replace the target word activation with the donor-context activation at this layer (approximately); values above 1 exaggerate the transfer.')
