@@ -659,19 +659,56 @@ with global_vocab_tab:
             source_word=st.selectbox('Choose a word to inspect',list(gd['words']),key='global_vocab_source')
             src=gd['words'][source_word]
             st.dataframe(pd.DataFrame([{'Token':t,'Cosine similarity':round(score,4)} for _,t,score in src['neighbours']]),use_container_width=True,hide_index=True)
-            st.markdown('**Build global embedding edits**')
-            st.caption('Each source token is edited everywhere it appears in the prompt and during generated tokens. The target can be another word from the vocabulary list.')
-            edit_words=st.multiselect('Words whose global embeddings to move',list(gd['words']),default=[source_word],key='global_vocab_edit_words')
+            st.markdown('**Preset experiments and manual global embedding edits**')
+            st.caption('Presets change the actual input embedding for the vocabulary token, wherever that token ID occurs. They are temporary for this generation.')
+            preset_mode=st.selectbox('Choose a preset experiment',[
+                'Manual editing',
+                'Bank → money (financial association)',
+                'Bank → money and away from river (strong sense override)',
+                'Bank → finance + investment (financial cluster)'
+            ],key='global_vocab_preset')
+            preset_strength=st.slider('Preset movement strength',0.0,3.0,1.0,0.1,key='global_vocab_preset_strength')
             global_edits={}; edit_rows=[]
-            for word in edit_words:
-                with st.expander(f'Edit global token: {word}',expanded=True):
-                    target=st.selectbox(f'Move {word} towards', ['(choose target)']+[w for w in gd['words'] if w!=word],key=f'gv_target_{word}')
-                    strength=st.slider(f'Association strength for {word}',-1.0,2.0,0.75,0.05,key=f'gv_strength_{word}')
-                    if target!='(choose target)':
-                        delta=(gd['words'][target]['vector']-gd['words'][word]['vector'])*strength
-                        import torch
-                        global_edits[gd['words'][word]['id']]=torch.tensor(delta,dtype=torch.float32)
-                        edit_rows.append({'Source':word,'Target':target,'Strength':strength,'Vector change L2':float(np.linalg.norm(delta))})
+            def add_global_edit(source,target,delta,description):
+                import torch
+                global_edits[gd['words'][source]['id']]=torch.tensor(delta,dtype=torch.float32)
+                edit_rows.append({'Source':source,'Target / operation':target,'Strength':preset_strength,'Vector change L2':float(np.linalg.norm(delta)),'Experiment':description})
+            if preset_mode!='Manual editing':
+                required=['bank','money']
+                missing=[w for w in required if w not in gd['words']]
+                if preset_mode.endswith('(strong sense override)') and 'river' not in gd['words']:
+                    missing.append('river')
+                if preset_mode.endswith('(financial cluster)') and not all(w in gd['words'] for w in ['finance','investment']):
+                    missing.extend([w for w in ['finance','investment'] if w not in gd['words']])
+                if missing:
+                    st.error('Load these words in the Words to explore field, then click Load global word representations: '+', '.join(sorted(set(missing))))
+                else:
+                    bank_vec=gd['words']['bank']['vector']
+                    money_delta=(gd['words']['money']['vector']-bank_vec)*preset_strength
+                    if preset_mode=='Bank → money (financial association)':
+                        add_global_edit('bank','money',money_delta,'Move bank towards money')
+                    elif preset_mode=='Bank → money and away from river (strong sense override)':
+                        river_vec=gd['words']['river']['vector']
+                        away_from_river=(bank_vec-river_vec)*preset_strength
+                        add_global_edit('bank','money',money_delta+away_from_river,'Move bank towards money and away from river')
+                    else:
+                        finance_vec=gd['words']['finance']['vector']
+                        invest_vec=gd['words']['investment']['vector']
+                        cluster_target=(gd['words']['money']['vector']+finance_vec+invest_vec)/3.0
+                        cluster_delta=(cluster_target-bank_vec)*preset_strength
+                        add_global_edit('bank','money / finance / investment',cluster_delta,'Move bank towards financial concept centroid')
+                    st.info('This changes the single-token input embedding for “bank”. It does not delete the river meaning from the model’s later layers or training. The experiment tests whether the altered global input vector biases interpretation.')
+            else:
+                edit_words=st.multiselect('Words whose global embeddings to move',list(gd['words']),default=[source_word],key='global_vocab_edit_words')
+                for word in edit_words:
+                    with st.expander(f'Edit global token: {word}',expanded=True):
+                        target=st.selectbox(f'Move {word} towards', ['(choose target)']+[w for w in gd['words'] if w!=word],key=f'gv_target_{word}')
+                        strength=st.slider(f'Association strength for {word}',-1.0,2.0,0.75,0.05,key=f'gv_strength_{word}')
+                        if target!='(choose target)':
+                            delta=(gd['words'][target]['vector']-gd['words'][word]['vector'])*strength
+                            import torch
+                            global_edits[gd['words'][word]['id']]=torch.tensor(delta,dtype=torch.float32)
+                            edit_rows.append({'Source':word,'Target / operation':target,'Strength':strength,'Vector change L2':float(np.linalg.norm(delta)),'Experiment':'Manual association'})
             if global_edits:
                 st.dataframe(pd.DataFrame(edit_rows),use_container_width=True,hide_index=True)
                 if st.button('▶ Generate with globally edited word embeddings',type='primary',key='run_global_vocab'):
