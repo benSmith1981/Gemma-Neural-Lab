@@ -54,6 +54,61 @@ def inspect_text(text, model_id, max_tokens=64):
 def safe_tokens(tokens):
     return [str(t).replace('▁','␠').replace('Ġ','␠') for t in tokens]
 
+def transformer_layers(model):
+    candidates = [
+        getattr(getattr(model, 'model', None), 'layers', None),
+        getattr(getattr(getattr(model, 'language_model', None), 'model', None), 'layers', None),
+        getattr(getattr(model, 'language_model', None), 'layers', None),
+    ]
+    for layers in candidates:
+        if layers is not None:
+            return layers
+    raise RuntimeError('Could not locate transformer layers in this model.')
+
+def make_steering_vector(positive_text, negative_text, model_id, layer_index):
+    import torch
+    tok, model, device = load_interpreter(model_id, bool(os.getenv('HF_TOKEN')))
+    layers = transformer_layers(model)
+    if layer_index < 0 or layer_index >= len(layers):
+        raise ValueError(f'Choose a layer from 0 to {len(layers)-1}.')
+    def mean_activation(text):
+        batch = tok(text, return_tensors='pt', truncation=True, max_length=160).to(device)
+        with torch.no_grad():
+            out = model(**batch, output_hidden_states=True, use_cache=False, return_dict=True)
+        return out.hidden_states[layer_index + 1][0].float().mean(dim=0).detach()
+    direction = mean_activation(positive_text) - mean_activation(negative_text)
+    direction = direction / torch.linalg.vector_norm(direction).clamp_min(1e-8)
+    return tok, model, device, direction, len(layers)
+
+def format_model_prompt(tok, prompt):
+    messages = [{'role': 'user', 'content': prompt}]
+    if hasattr(tok, 'apply_chat_template'):
+        try:
+            return tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        except Exception:
+            pass
+    return prompt
+
+def generate_model_text(tok, model, device, prompt, layer_index=None, direction=None, strength=0.0, max_new_tokens=120):
+    import torch
+    handle = None
+    if direction is not None and strength != 0:
+        module = transformer_layers(model)[layer_index]
+        def hook(_module, _inputs, output):
+            hidden = output[0] if isinstance(output, tuple) else output
+            delta = direction.to(device=hidden.device, dtype=hidden.dtype).view(1, 1, -1) * float(strength)
+            changed = hidden + delta
+            return (changed,) + output[1:] if isinstance(output, tuple) else changed
+        handle = module.register_forward_hook(hook)
+    try:
+        inputs = tok(format_model_prompt(tok, prompt), return_tensors='pt').to(device)
+        with torch.no_grad():
+            output = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False, use_cache=False)
+        return tok.decode(output[0, inputs['input_ids'].shape[1]:], skip_special_tokens=True).strip()
+    finally:
+        if handle is not None:
+            handle.remove()
+
 try:
     models = ollama_tags()
     connected = True
@@ -74,7 +129,7 @@ with st.sidebar:
     hf_model = st.text_input('Hugging Face model ID', DEFAULT_HF_MODEL, help='Gemma downloads may require accepting Google’s licence on Hugging Face and setting HF_TOKEN.')
     st.caption('Ollama generates agent replies. Transformers loads corresponding Hugging Face weights to inspect hidden states.')
 
-agents_tab, compare_tab, network_tab, vector_tab, guide_tab = st.tabs(['🤖 Agent experiment', '🔬 Compare words & questions', '🕸️ Neural activity explorer', '🌌 Vector space explorer', '📘 How to interpret this'])
+agents_tab, compare_tab, network_tab, vector_tab, steering_tab, guide_tab = st.tabs(['🤖 Agent experiment', '🔬 Compare words & questions', '🕸️ Neural activity explorer', '🌌 Vector space explorer', '🧪 Feature steering lab', '📘 How to interpret this'])
 
 with agents_tab:
     st.subheader('Watch agents reason together')
@@ -236,6 +291,38 @@ with vector_tab:
         st.line_chart(pd.Series(matrix[chosen],name='Embedding value'))
         st.caption(f'Vector dimensions: {matrix.shape[1]}')
 
+
+with steering_tab:
+    st.subheader('Intervene on a learned activation direction')
+    st.write('Build a direction from contrasting examples, then add or subtract it at a selected transformer layer during generation.')
+    st.warning('This changes activations in the Hugging Face Transformers model for this generation only. It does not alter Ollama weights or permanently retrain Gemma. The direction is distributed across the hidden dimensions; it is not assumed to be one neuron.')
+    pos_text=st.text_area('Positive examples · financial-bank meaning','The bank approved the mortgage.\nShe deposited money at the bank.\nThe financial institution offered a loan.',height=110,key='steer_positive')
+    neg_text=st.text_area('Contrast examples · river-bank meaning','The fisherman sat on the river bank.\nThe river overflowed its bank after the storm.\nWe walked along the grassy bank.',height=110,key='steer_negative')
+    target_prompt=st.text_area('Question to ask Gemma','Explain what happens when a fisherman sits on the bank of a river.',height=90,key='steer_prompt')
+    layer_index=st.number_input('Transformer layer (zero-based)',min_value=0,max_value=63,value=12,step=1,key='steer_layer')
+    strength=st.slider('Steering strength',min_value=-5.0,max_value=5.0,value=2.0,step=0.25,help='Positive pushes towards the positive examples; negative pushes towards the contrast examples.',key='steer_strength')
+    if st.button('🧪 Build direction and compare outputs',type='primary',key='run_steering'):
+        try:
+            with st.spinner('Measuring contrast activations and generating baseline and steered answers…'):
+                tok,model,device,direction,total_layers=make_steering_vector(pos_text,neg_text,hf_model,int(layer_index))
+                baseline=generate_model_text(tok,model,device,target_prompt)
+                steered=generate_model_text(tok,model,device,target_prompt,int(layer_index),direction,strength)
+                st.session_state['steering_result']={'baseline':baseline,'steered':steered,'layer':int(layer_index),'strength':float(strength),'layers':total_layers}
+            st.success(f'Intervention complete. Model has {total_layers} transformer layers.')
+        except Exception as e:
+            st.error(f'Could not run feature-steering experiment: {e}')
+            st.info('Check Hugging Face model access and choose a layer within the model range. This experiment uses Transformers, not Ollama.')
+    if st.session_state.get('steering_result'):
+        result=st.session_state['steering_result']
+        left,right=st.columns(2)
+        with left:
+            st.markdown('**Baseline · no intervention**')
+            st.write(result['baseline'])
+        with right:
+            st.markdown(f"**Steered · layer {result['layer']} · strength {result['strength']:+.2f}**")
+            st.write(result['steered'])
+        st.caption('A changed answer demonstrates an effect of this intervention, not proof that a single neuron represents the concept. Repeat with several prompts and strengths to test reliability.')
+
 with guide_tab:
     st.subheader('What this lab actually measures')
     st.markdown("""
@@ -243,7 +330,7 @@ with guide_tab:
 - **Attention:** how each query token distributes attention over key tokens in the final layer, averaged across heads. Attention is not automatically an explanation of reasoning.
 - **PCA:** projection of high-dimensional token vectors; some information is lost.
 - **Layer distance:** L2 distance between mean hidden-state vectors for two prompts; not a semantic score.
-- **Agents:** three role prompts call one local Ollama model sequentially; they are not three independent neural networks.
+- **Feature steering:** a contrastive activation direction is injected into a selected transformer block during generation. This tests causal influence, but does not identify a single semantic neuron.\n- **Agents:** three role prompts call one local Ollama model sequentially; they are not three independent neural networks.
 
 Suggested experiments:
 1. “The bat flew” vs “The bat cracked”.
