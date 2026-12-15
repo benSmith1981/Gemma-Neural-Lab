@@ -175,7 +175,7 @@ with network_tab:
 with vector_tab:
     st.subheader('Explore Gemma text vectors in 3D')
     st.write('Compare whole-text embeddings returned by Ollama. This is complementary to token-level hidden states; it is not the same measurement.')
-    st.caption('Ollama /api/embed returns one vector per complete input text.')
+    st.caption('Uses Ollama /api/embed when supported. If Ollama returns HTTP 501, falls back to mean-pooled final-layer token states from the selected Hugging Face Gemma model.')
     default_texts=['The investor visited the bank.','The fisherman sat beside the bank.','The river flooded the bank.','The bank approved the loan.','The river flowed through the valley.','The dog chased the cat.','The cat chased the dog.','Python is used to train neural networks.','An algorithm sorts a list of numbers.','I feel happy and excited.','I feel sad and disappointed.','Gravity attracts objects with mass.']
     vector_input=st.text_area('One sentence per line','\n'.join(default_texts),height=230,key='vector_input')
     projection=st.selectbox('Projection method',['PCA','t-SNE'],key='vector_projection')
@@ -184,18 +184,39 @@ with vector_tab:
             lines=[line.strip() for line in vector_input.splitlines() if line.strip()]
             if len(lines)<3: st.warning('Enter at least three sentences.')
             else:
-                vectors=[]; progress=st.progress(0)
-                for i,line in enumerate(lines):
-                    response=requests.post(f'{OLLAMA_URL}/api/embed',json={'model':ollama_model,'input':line},timeout=180)
-                    response.raise_for_status(); vectors.append(response.json()['embeddings'][0]); progress.progress((i+1)/len(lines))
+                vectors=[]; progress=st.progress(0); vector_source='Ollama embedding endpoint'
+                # Try Ollama's native embedding API first. Some model/server combinations
+                # return HTTP 501 because the loaded model does not implement embeddings.
+                try:
+                    for i,line in enumerate(lines):
+                        response=requests.post(f'{OLLAMA_URL}/api/embed',json={'model':ollama_model,'input':line},timeout=180)
+                        response.raise_for_status()
+                        vectors.append(response.json()['embeddings'][0])
+                        progress.progress((i+1)/len(lines))
+                except requests.RequestException as ollama_error:
+                    status = getattr(getattr(ollama_error, 'response', None), 'status_code', None)
+                    if status != 501:
+                        raise
+                    # Fallback: derive sentence vectors from the same Gemma checkpoint
+                    # used by the neural inspector, by mean-pooling final-layer token states.
+                    vector_source='Gemma mean-pooled final-layer hidden states (Transformers fallback)'
+                    vectors=[]; progress.progress(0)
+                    for i,line in enumerate(lines):
+                        tokens, hidden_states, attention = inspect_text(line, hf_model, max_tokens=256)
+                        sentence_vector=hidden_states[-1].mean(axis=0)
+                        vectors.append(sentence_vector)
+                        progress.progress((i+1)/len(lines))
+                    st.warning('Ollama returned 501 for /api/embed. Using mean-pooled Gemma hidden states from the Hugging Face model instead. This is a different, clearly labelled measurement.')
                 matrix=np.asarray(vectors,dtype=np.float32)
+                if matrix.shape[0] < 3 or matrix.shape[1] < 3:
+                    raise ValueError('The embedding vectors do not have enough dimensions for a 3D projection.')
                 if projection=='PCA': coords=PCA(n_components=3).fit_transform(matrix)
                 else:
                     from sklearn.manifold import TSNE
                     perplexity=min(10,max(2,(len(lines)-1)//3))
                     coords=TSNE(n_components=3,perplexity=perplexity,init='pca',learning_rate='auto',random_state=7).fit_transform(matrix)
                 frame=pd.DataFrame({'PC1':coords[:,0],'PC2':coords[:,1],'PC3':coords[:,2],'Sentence':lines})
-                fig=px.scatter_3d(frame,x='PC1',y='PC2',z='PC3',hover_name='Sentence',title=f'{projection} projection of Ollama text embeddings')
+                fig=px.scatter_3d(frame,x='PC1',y='PC2',z='PC3',hover_name='Sentence',title=f'{projection} projection · {vector_source}')
                 fig.update_traces(marker=dict(size=6,opacity=.85)); fig.update_layout(height=650,margin=dict(l=0,r=0,t=45,b=0))
                 st.plotly_chart(fig,use_container_width=True)
                 from sklearn.preprocessing import normalize
@@ -204,10 +225,11 @@ with vector_tab:
                 st.dataframe(pd.DataFrame(similarity,index=lines,columns=lines).style.format('{:.3f}'),use_container_width=True)
                 st.download_button('Download vectors CSV',pd.DataFrame(matrix).to_csv(index=False).encode(),'gemma_text_vectors.csv','text/csv')
                 st.session_state['vector_matrix']=matrix; st.session_state['vector_texts']=lines
-                st.success(f'Extracted {len(lines)} vectors, each with {matrix.shape[1]} dimensions.')
+                st.session_state['vector_source']=vector_source
+                st.success(f'Extracted {len(lines)} vectors, each with {matrix.shape[1]} dimensions. Source: {vector_source}.')
         except Exception as e:
-            st.error(f'Could not extract Ollama embeddings: {e}')
-            st.info('Check Ollama and ensure the selected model supports /api/embed.')
+            st.error(f'Could not extract text vectors: {e}')
+            st.info('If the Hugging Face fallback is required, check that the selected model can be downloaded and that HF_TOKEN is configured if access is gated.')
     if 'vector_matrix' in st.session_state:
         matrix=st.session_state['vector_matrix']; texts=st.session_state['vector_texts']
         chosen=st.selectbox('Inspect a saved text vector',range(len(texts)),format_func=lambda i:texts[i],key='vector_inspect')
