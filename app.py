@@ -950,14 +950,17 @@ with context_lab_tab:
         sentence_b=st.text_area('Context B · financial meaning','The customer deposited money at the bank.',height=100,key='ctx_sentence_b')
     with c3:
         sentence_c=st.text_area('Context C · aircraft meaning','The aircraft entered a steep bank during its turn.',height=100,key='ctx_sentence_c')
+    context_question=st.text_area('Question to ask about each sentence',"What does the word 'bank' mean in this sentence? Explain your answer.",height=75,key='ctx_question')
+    st.caption('The same question is appended to all three contexts, so the model has a clear task and the comparison is fair.')
     if st.button('🧬 Compare all three contextual trajectories',type='primary',key='ctx_compare'):
         try:
             with st.spinner('Capturing the target word through every transformer layer in all three contexts…'):
                 tok,model,device=load_interpreter(hf_model,bool(os.getenv('HF_TOKEN')))
                 trajectories={}
                 for name,sentence in [('River',sentence_a),('Financial',sentence_b),('Aircraft',sentence_c)]:
-                    trajectories[name]=capture_context_trajectory(tok,model,device,sentence,target_word)[0]
-                st.session_state['context_lab_data']={'trajectories':trajectories,'word':target_word,'sentences':{'River':sentence_a,'Financial':sentence_b,'Aircraft':sentence_c}}
+                    full_prompt=sentence+'\\n\\n'+context_question
+                    trajectories[name]=capture_context_trajectory(tok,model,device,full_prompt,target_word)[0]
+                st.session_state['context_lab_data']={'trajectories':trajectories,'word':target_word,'question':context_question,'sentences':{'River':sentence_a,'Financial':sentence_b,'Aircraft':sentence_c}}
             st.success('Captured all three trajectories.')
         except Exception as e:
             st.error(f'Could not compare contexts: {e}')
@@ -995,10 +998,10 @@ with context_lab_tab:
         st.plotly_chart(sim_fig,use_container_width=True)
         st.dataframe(sim_frame[sim_frame['Layer'].isin(sorted(set([0,1,2,layer_count//4,layer_count//2,3*layer_count//4,layer_count-1])))].round(4),use_container_width=True,hide_index=True)
         st.divider()
-        st.markdown('**Change the sentence by transferring a word representation from another context**')
-        st.write('Choose a target sentence, a donor sentence, and a transformer layer. The selected word in the target receives a scaled activation difference pointing towards the same word in the donor context.')
-        target_context=st.selectbox('Sentence to change',['River','Financial','Aircraft'],index=0,key='ctx_target')
-        donor_context=st.selectbox('Representation to borrow from',['Financial','River','Aircraft'],index=1,key='ctx_donor')
+        st.markdown('**Change the interpretation by transferring a word representation**')
+        st.write('The model will be asked the same question about the sentence before and after the intervention. We change the selected word’s full hidden-state vector in the target sentence, nudging it towards the same word’s representation in the donor context.')
+        target_context=st.selectbox('Sentence whose interpretation you want to change',['River','Financial','Aircraft'],index=0,key='ctx_target')
+        donor_context=st.selectbox('Meaning/context to transfer from',['Financial','River','Aircraft'],index=0,key='ctx_donor')
         if target_context==donor_context:
             st.warning('Choose two different contexts for a meaningful transfer.')
         else:
@@ -1010,11 +1013,14 @@ with context_lab_tab:
                 try:
                     with st.spinner('Running original and context-transferred generations…'):
                         tok,model,device=load_interpreter(hf_model,bool(os.getenv('HF_TOKEN')))
-                        target_text=cd['sentences'][target_context]
-                        donor_text=cd['sentences'][donor_context]
+                        target_sentence=cd['sentences'][target_context]
+                        donor_sentence=cd['sentences'][donor_context]
+                        question=cd.get('question',context_question)
+                        target_text=target_sentence+'\\n\\n'+question
+                        donor_text=donor_sentence+'\\n\\n'+question
                         baseline=generate_model_text(tok,model,device,target_text)
                         changed,delta_norm=generate_with_context_transfer(tok,model,device,target_text,donor_text,cd['word'],intervention_layer,intervention_strength)
-                        st.session_state['context_lab_output']={'baseline':baseline,'changed':changed,'target':target_context,'donor':donor_context,'layer':intervention_layer,'strength':intervention_strength,'delta_norm':delta_norm,'target_text':target_text}
+                        st.session_state['context_lab_output']={'baseline':baseline,'changed':changed,'target':target_context,'donor':donor_context,'layer':intervention_layer,'strength':intervention_strength,'delta_norm':delta_norm,'target_text':target_text,'question':question}
                 except Exception as e:
                     st.error(f'Context transfer failed: {e}')
             if st.session_state.get('context_lab_output'):
@@ -1026,8 +1032,10 @@ with context_lab_tab:
                 with right:
                     st.markdown('**Output after context transfer**')
                     st.write(result['changed'])
-                st.caption(f"Transferred {result['target']} → {result['donor']} at layer {result['layer']}, strength {result['strength']}. Full-vector displacement L2: {result['delta_norm']:.4f}.")
-                st.caption('This changes the target word activation for the selected prompt at one layer during generation. It does not permanently change model weights.')
+                st.markdown('**Exact prompt sent to Gemma**')
+                st.code(result['target_text'])
+                st.caption(f"Changed the {result['target']} sentence using the {result['donor']} representation at layer {result['layer']}, strength {result['strength']}. Full-vector displacement L2: {result['delta_norm']:.4f}.")
+                st.caption('The intervention changes the target word activation at one transformer layer during generation. It does not permanently change model weights. If the two answers are similar, that means this particular intervention did not noticeably change the generated response; it is not evidence that the word has no contextual representation.')
 
 with guide_tab:
     st.subheader('What this lab actually measures')
