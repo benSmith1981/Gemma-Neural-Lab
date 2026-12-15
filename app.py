@@ -630,6 +630,31 @@ with global_vocab_tab:
         gd=st.session_state['global_vocab_data']
         st.dataframe(pd.DataFrame(gd['records']),use_container_width=True,hide_index=True)
         if gd['words']:
+            # Build a local 3D view from the chosen vocabulary tokens and their nearest neighbours.
+            vocab_vectors=[]; vocab_labels=[]; vocab_roles=[]
+            tok,model,device=load_interpreter(hf_model,bool(os.getenv('HF_TOKEN')))
+            for word,info in gd['words'].items():
+                vocab_vectors.append(info['vector']); vocab_labels.append(word); vocab_roles.append('Selected vocabulary word')
+                for neighbour_id, neighbour_token, similarity in info['neighbours'][:5]:
+                    neighbour_vector=model.get_input_embeddings().weight[neighbour_id].detach().float().cpu().numpy()
+                    vocab_vectors.append(neighbour_vector)
+                    vocab_labels.append(neighbour_token)
+                    vocab_roles.append('Nearest vocabulary neighbour')
+            unique={}
+            for vector,label,role in zip(vocab_vectors,vocab_labels,vocab_roles):
+                unique[label]=(vector,label,role)
+            vocab_vectors=[x[0] for x in unique.values()]
+            vocab_labels=[x[1] for x in unique.values()]
+            vocab_roles=[x[2] for x in unique.values()]
+            if len(vocab_vectors)>=3:
+                vocab_pca=PCA(n_components=3)
+                vocab_coords=vocab_pca.fit_transform(np.asarray(vocab_vectors))
+                vocab_frame=pd.DataFrame(vocab_coords,columns=['PC1','PC2','PC3'])
+                vocab_frame['Token']=vocab_labels; vocab_frame['Type']=vocab_roles
+                fig=px.scatter_3d(vocab_frame,x='PC1',y='PC2',z='PC3',color='Type',text='Token',hover_data=['Token'],title='Global input-embedding space · selected words and nearest neighbours')
+                fig.update_traces(marker=dict(size=6))
+                st.plotly_chart(fig,use_container_width=True)
+                st.caption('This is a local projection of selected entries from Gemma’s full vocabulary table, not a 3D rendering of every vocabulary token.')
             st.markdown('**Nearest neighbours in Gemma’s original input-embedding space**')
             source_word=st.selectbox('Choose a word to inspect',list(gd['words']),key='global_vocab_source')
             src=gd['words'][source_word]
