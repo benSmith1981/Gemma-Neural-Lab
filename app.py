@@ -677,7 +677,7 @@ with global_vocab_tab:
                 tok,model,device=load_interpreter(hf_model,bool(os.getenv('HF_TOKEN')))
                 records=[]; word_data={}
                 for word in vocab_targets:
-                    token_id, pieces, neighbours=nearest_vocab_tokens(tok,model,word,100)
+                    token_id, pieces, neighbours=nearest_vocab_tokens(tok,model,word,500)
                     variants=get_global_token_variants(tok,word)
                     if token_id is None or not variants:
                         records.append({'Word':word,'Token pieces':str(tok.convert_ids_to_tokens(pieces)),'Status':'No single-token variant found; cannot safely edit'})
@@ -722,7 +722,7 @@ with global_vocab_tab:
             st.markdown('**Nearest neighbours in Gemma’s original input-embedding space**')
             source_word=st.selectbox('Choose a word to inspect',list(gd['words']),key='global_vocab_source')
             src=gd['words'][source_word]
-            neighbour_limit=st.select_slider('Number of nearest vocabulary entries to display',[10,25,50,100],value=100,key='global_neighbour_limit')
+            neighbour_limit=st.select_slider('Number of nearest vocabulary entries to display',[10,25,50,100,250,500],value=100,key='global_neighbour_limit')
             neighbour_rows=[{'Token ID':i,'Token':t,'Cosine similarity':round(score,5)} for i,t,score in src['neighbours'][:neighbour_limit]]
             st.dataframe(pd.DataFrame(neighbour_rows),use_container_width=True,hide_index=True)
             st.caption('Cosine similarity is calculated directly from the selected input-embedding vector and vocabulary vectors. It is a geometric similarity, not a guaranteed synonym or human-readable definition.')
