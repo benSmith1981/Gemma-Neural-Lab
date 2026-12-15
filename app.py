@@ -1,0 +1,233 @@
+import os, json, time, re, requests
+import streamlit as st
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+from sklearn.decomposition import PCA
+
+OLLAMA_URL = os.getenv('OLLAMA_URL', 'http://localhost:11434')
+DEFAULT_HF_MODEL = os.getenv('HF_MODEL', 'google/gemma-3-1b-it')
+
+st.set_page_config(page_title='Gemma Neural Lab', page_icon='🧠', layout='wide')
+st.title('🧠 Gemma Neural Lab')
+st.caption('Live local agents, real transformer activations, attention inspection and Ollama vector-space exploration.')
+
+@st.cache_data(ttl=15)
+def ollama_tags():
+    r = requests.get(f'{OLLAMA_URL}/api/tags', timeout=4); r.raise_for_status()
+    return [m['name'] for m in r.json().get('models', [])]
+
+def ollama_chat(model, messages, temperature=0.4):
+    r = requests.post(f'{OLLAMA_URL}/api/chat', json={'model':model,'messages':messages,'stream':False,'options':{'temperature':temperature}}, timeout=180)
+    r.raise_for_status(); return r.json()['message']['content']
+
+@st.cache_resource(show_spinner=False)
+def load_interpreter(model_id, token_marker):
+    import torch
+    from transformers import AutoTokenizer, AutoModelForCausalLM
+    token = os.getenv('HF_TOKEN') or None
+    tok = AutoTokenizer.from_pretrained(model_id, token=token)
+    kwargs = {'torch_dtype': torch.float16 if torch.backends.mps.is_available() else torch.float32, 'low_cpu_mem_usage': True, 'token': token}
+    try:
+        model = AutoModelForCausalLM.from_pretrained(model_id, attn_implementation='eager', **kwargs)
+    except TypeError:
+        model = AutoModelForCausalLM.from_pretrained(model_id, **kwargs)
+    device = 'mps' if torch.backends.mps.is_available() else 'cpu'
+    model.to(device); model.eval()
+    return tok, model, device
+
+def inspect_text(text, model_id, max_tokens=64):
+    import torch
+    tok, model, device = load_interpreter(model_id, bool(os.getenv('HF_TOKEN')))
+    batch = tok(text, return_tensors='pt', truncation=True, max_length=max_tokens).to(device)
+    with torch.no_grad():
+        out = model(**batch, output_hidden_states=True, output_attentions=True, use_cache=False, return_dict=True)
+    ids = batch['input_ids'][0].detach().cpu().tolist()
+    tokens = tok.convert_ids_to_tokens(ids)
+    hs = np.stack([x[0].float().detach().cpu().numpy() for x in out.hidden_states], axis=0)
+    attn = None
+    if getattr(out, 'attentions', None):
+        attn = out.attentions[-1][0].float().mean(dim=0).detach().cpu().numpy()
+    return tokens, hs, attn
+
+def safe_tokens(tokens):
+    return [str(t).replace('▁','␠').replace('Ġ','␠') for t in tokens]
+
+try:
+    models = ollama_tags()
+    connected = True
+except Exception:
+    models, connected = [], False
+
+with st.sidebar:
+    st.header('Local model')
+    st.write('Ollama API:', '🟢 connected' if connected else '🔴 unavailable')
+    if not connected: st.error('Start Ollama: open the Ollama app, then retry.')
+    if models:
+        default_idx = next((i for i,m in enumerate(models) if 'gemma3' in m.lower()), 0)
+        ollama_model = st.selectbox('Ollama model', models, index=default_idx)
+    else:
+        ollama_model = st.text_input('Ollama model name', 'gemma3:1b')
+    st.divider()
+    st.subheader('Neural inspection model')
+    hf_model = st.text_input('Hugging Face model ID', DEFAULT_HF_MODEL, help='Gemma downloads may require accepting Google’s licence on Hugging Face and setting HF_TOKEN.')
+    st.caption('Ollama generates agent replies. Transformers loads corresponding Hugging Face weights to inspect hidden states.')
+
+agents_tab, compare_tab, network_tab, vector_tab, guide_tab = st.tabs(['🤖 Agent experiment', '🔬 Compare words & questions', '🕸️ Neural activity explorer', '🌌 Vector space explorer', '📘 How to interpret this'])
+
+with agents_tab:
+    st.subheader('Watch agents reason together')
+    st.write('Each role is a separate call to your local Ollama model. Transcript is real model output; neural panels capture activations separately.')
+    topic = st.text_area('Experiment question', 'Should a city replace some car lanes with protected cycle lanes?', height=90)
+    rounds = st.slider('Discussion rounds', 1, 3, 2)
+    roles = [
+      ('Researcher','Identify the strongest evidence, assumptions and uncertainties. Be concise.'),
+      ('Critic','Challenge the previous answer. Find weak assumptions, missing evidence and counterexamples.'),
+      ('Synthesiser','Compare the positions and produce a balanced conclusion. State what would change your mind.')]
+    if st.button('▶ Run agent experiment', type='primary', disabled=not connected):
+        transcript=[]; context=''
+        panel=st.container()
+        with st.spinner('Agents are exchanging messages through Ollama…'):
+            for rnd in range(rounds):
+                for name, instruction in roles:
+                    prompt=f'Experiment: {topic}\nRound: {rnd+1}\nPrevious discussion:\n{context[-6500:]}\n\nYour role: {instruction}\nRespond to the discussion, not just the original question.'
+                    answer=ollama_chat(ollama_model,[{'role':'user','content':prompt}])
+                    item={'round':rnd+1,'agent':name,'message':answer}; transcript.append(item)
+                    context += f"\n{name}: {answer}\n"
+                    with panel:
+                        with st.chat_message(name.lower()):
+                            st.markdown(f'**Round {rnd+1} · {name}**\n\n{answer}')
+        st.session_state['agent_transcript']=transcript
+        st.success('Experiment complete. Transcript saved below.')
+    if st.session_state.get('agent_transcript'):
+        st.download_button('Download agent transcript (JSON)', json.dumps(st.session_state['agent_transcript'],indent=2), 'agent_transcript.json','application/json')
+        st.markdown('**Inspect the neural response to any agent message**')
+        choices=[f"R{x['round']} · {x['agent']}" for x in st.session_state['agent_transcript']]
+        selected=st.selectbox('Choose message',range(len(choices)),format_func=lambda i:choices[i])
+        chosen=st.session_state['agent_transcript'][selected]
+        st.text_area('Selected agent text',chosen['message'],height=100,key='agent_selected_text')
+        if st.button('Capture this message in the neural explorer'):
+            st.session_state['inspect_text']=chosen['message']
+            st.info('Message copied to the comparison tab input.')
+
+with compare_tab:
+    st.subheader('Does one word produce a different internal representation?')
+    c1,c2=st.columns(2)
+    with c1: text_a=st.text_area('Input A','The animal sat on the bank.',height=100)
+    with c2: text_b=st.text_area('Input B','The investor visited the bank.',height=100)
+    st.caption('A useful controlled test changes one word or surrounding context.')
+    if st.button('🔬 Compare actual activations', type='primary'):
+        try:
+            with st.spinner('Loading model and capturing hidden states… first run may download weights.'):
+                ta,ha,aa=inspect_text(text_a,hf_model); tb,hb,ab=inspect_text(text_b,hf_model)
+            st.session_state['comparison']={'ta':ta,'ha':ha,'aa':aa,'tb':tb,'hb':hb,'ab':ab,'a':text_a,'b':text_b}
+            st.success('Captured real hidden-state tensors from the model.')
+        except Exception as e:
+            st.error(f'Could not load or inspect the model: {e}')
+            st.info('Gemma access may require accepting the model licence at huggingface.co/google/gemma-3-1b-it and setting HF_TOKEN.')
+    if 'comparison' in st.session_state:
+        d=st.session_state['comparison']; ha,hb=d['ha'],d['hb']
+        va=ha.mean(axis=1); vb=hb.mean(axis=1)
+        n=min(len(va),len(vb)); diff=np.linalg.norm(va[:n]-vb[:n],axis=1)
+        st.markdown('**Layer-by-layer representation difference**')
+        st.plotly_chart(px.line(x=list(range(n)),y=diff,markers=True,labels={'x':'Layer (0 = embedding)','y':'L2 distance'},title='Difference between mean token representations'),use_container_width=True)
+        st.caption('Distance between mean token hidden-state vectors; not a measure of meaning or confidence.')
+        layer=st.slider('Layer to inspect',0,n-1,min(n-1,n//2),key='cmp_layer')
+        xa=ha[layer]; xb=hb[layer]; joined=np.concatenate([xa,xb],axis=0)
+        coords=PCA(n_components=2).fit_transform(joined)
+        frame=pd.DataFrame({'PC1':coords[:,0],'PC2':coords[:,1],'Token':safe_tokens(d['ta'])+safe_tokens(d['tb']),'Input':['A']*len(xa)+['B']*len(xb)})
+        st.plotly_chart(px.scatter(frame,x='PC1',y='PC2',color='Input',hover_data=['Token'],text='Token',title=f'Token representations at layer {layer}'),use_container_width=True)
+        if d['aa'] is not None and d['ab'] is not None:
+            a,b=st.columns(2)
+            with a: st.plotly_chart(px.imshow(d['aa'],x=safe_tokens(d['ta']),y=safe_tokens(d['ta']),aspect='auto',title='Input A · mean attention heads',labels={'x':'Key token','y':'Query token','color':'Attention'}),use_container_width=True)
+            with b: st.plotly_chart(px.imshow(d['ab'],x=safe_tokens(d['tb']),y=safe_tokens(d['tb']),aspect='auto',title='Input B · mean attention heads',labels={'x':'Key token','y':'Query token','color':'Attention'}),use_container_width=True)
+        st.markdown('**Raw activation values**')
+        which=st.radio('Input',['A','B'],horizontal=True,key='rawwhich')
+        arr=ha if which=='A' else hb; toks=d['ta'] if which=='A' else d['tb']
+        view=arr[layer][:,:min(128,arr.shape[2])]
+        st.plotly_chart(px.imshow(view.T,x=safe_tokens(toks),y=[f'unit {i}' for i in range(view.shape[1])],aspect='auto',color_continuous_scale='RdBu_r',title=f'Hidden-state values · layer {layer}'),use_container_width=True)
+
+with network_tab:
+    st.subheader('Layer × token activation map')
+    st.write('Each cell is the RMS magnitude of the hidden-state vector for one token at one layer.')
+    prompt=st.text_area('Text to inspect',st.session_state.get('inspect_text','Why does the same word mean different things in different sentences?'),height=90,key='network_prompt')
+    if st.button('⚡ Illuminate network',type='primary'):
+        try:
+            with st.spinner('Running forward pass and collecting hidden states…'):
+                tokens,hs,att=inspect_text(prompt,hf_model)
+            st.session_state['single']={'tokens':tokens,'hs':hs,'att':att,'prompt':prompt}
+            st.success(f'Captured {hs.shape[0]-1} transformer layers and {hs.shape[1]} tokens.')
+        except Exception as e:
+            st.error(f'Activation capture failed: {e}')
+            st.info('Check Hugging Face model access and HF_TOKEN. Start with google/gemma-3-1b-it on a 16GB Mac.')
+    if 'single' in st.session_state:
+        d=st.session_state['single']; hs=d['hs']; tokens=safe_tokens(d['tokens'])
+        rms=np.sqrt(np.mean(np.square(hs),axis=2))
+        st.plotly_chart(px.imshow(rms,x=tokens,y=[f'Layer {i}' for i in range(hs.shape[0])],aspect='auto',color_continuous_scale='Viridis',title='Hidden-state RMS · layer × token'),use_container_width=True)
+        layer=st.slider('Choose layer',0,hs.shape[0]-1,hs.shape[0]-1,key='single_layer')
+        vec=hs[layer]
+        st.plotly_chart(px.bar(x=tokens,y=np.linalg.norm(vec,axis=1),labels={'x':'Token','y':'Hidden-state L2 norm'},title=f'Activation magnitude per token · layer {layer}'),use_container_width=True)
+        if d['att'] is not None:
+            st.plotly_chart(px.imshow(d['att'],x=tokens,y=tokens,aspect='auto',title='Final-layer attention · averaged across heads',labels={'x':'Key token','y':'Query token','color':'Attention'}),use_container_width=True)
+        st.download_button('Download captured activations (NumPy)',data=hs.astype('float32').tobytes(),file_name='hidden_states_float32.bin',mime='application/octet-stream')
+
+with vector_tab:
+    st.subheader('Explore Gemma text vectors in 3D')
+    st.write('Compare whole-text embeddings returned by Ollama. This is complementary to token-level hidden states; it is not the same measurement.')
+    st.caption('Ollama /api/embed returns one vector per complete input text.')
+    default_texts=['The investor visited the bank.','The fisherman sat beside the bank.','The river flooded the bank.','The bank approved the loan.','The river flowed through the valley.','The dog chased the cat.','The cat chased the dog.','Python is used to train neural networks.','An algorithm sorts a list of numbers.','I feel happy and excited.','I feel sad and disappointed.','Gravity attracts objects with mass.']
+    vector_input=st.text_area('One sentence per line','\n'.join(default_texts),height=230,key='vector_input')
+    projection=st.selectbox('Projection method',['PCA','t-SNE'],key='vector_projection')
+    if st.button('🌌 Extract and plot vectors',type='primary',key='extract_vectors'):
+        try:
+            lines=[line.strip() for line in vector_input.splitlines() if line.strip()]
+            if len(lines)<3: st.warning('Enter at least three sentences.')
+            else:
+                vectors=[]; progress=st.progress(0)
+                for i,line in enumerate(lines):
+                    response=requests.post(f'{OLLAMA_URL}/api/embed',json={'model':ollama_model,'input':line},timeout=180)
+                    response.raise_for_status(); vectors.append(response.json()['embeddings'][0]); progress.progress((i+1)/len(lines))
+                matrix=np.asarray(vectors,dtype=np.float32)
+                if projection=='PCA': coords=PCA(n_components=3).fit_transform(matrix)
+                else:
+                    from sklearn.manifold import TSNE
+                    perplexity=min(10,max(2,(len(lines)-1)//3))
+                    coords=TSNE(n_components=3,perplexity=perplexity,init='pca',learning_rate='auto',random_state=7).fit_transform(matrix)
+                frame=pd.DataFrame({'PC1':coords[:,0],'PC2':coords[:,1],'PC3':coords[:,2],'Sentence':lines})
+                fig=px.scatter_3d(frame,x='PC1',y='PC2',z='PC3',hover_name='Sentence',title=f'{projection} projection of Ollama text embeddings')
+                fig.update_traces(marker=dict(size=6,opacity=.85)); fig.update_layout(height=650,margin=dict(l=0,r=0,t=45,b=0))
+                st.plotly_chart(fig,use_container_width=True)
+                from sklearn.preprocessing import normalize
+                similarity=normalize(matrix)@normalize(matrix).T
+                st.subheader('Cosine similarity')
+                st.dataframe(pd.DataFrame(similarity,index=lines,columns=lines).style.format('{:.3f}'),use_container_width=True)
+                st.download_button('Download vectors CSV',pd.DataFrame(matrix).to_csv(index=False).encode(),'gemma_text_vectors.csv','text/csv')
+                st.session_state['vector_matrix']=matrix; st.session_state['vector_texts']=lines
+                st.success(f'Extracted {len(lines)} vectors, each with {matrix.shape[1]} dimensions.')
+        except Exception as e:
+            st.error(f'Could not extract Ollama embeddings: {e}')
+            st.info('Check Ollama and ensure the selected model supports /api/embed.')
+    if 'vector_matrix' in st.session_state:
+        matrix=st.session_state['vector_matrix']; texts=st.session_state['vector_texts']
+        chosen=st.selectbox('Inspect a saved text vector',range(len(texts)),format_func=lambda i:texts[i],key='vector_inspect')
+        st.line_chart(pd.Series(matrix[chosen],name='Embedding value'))
+        st.caption(f'Vector dimensions: {matrix.shape[1]}')
+
+with guide_tab:
+    st.subheader('What this lab actually measures')
+    st.markdown("""
+- **Hidden states:** vector representations at each transformer block, captured from the actual model.
+- **Attention:** how each query token distributes attention over key tokens in the final layer, averaged across heads. Attention is not automatically an explanation of reasoning.
+- **PCA:** projection of high-dimensional token vectors; some information is lost.
+- **Layer distance:** L2 distance between mean hidden-state vectors for two prompts; not a semantic score.
+- **Agents:** three role prompts call one local Ollama model sequentially; they are not three independent neural networks.
+
+Suggested experiments:
+1. “The bat flew” vs “The bat cracked”.
+2. “River bank” vs “bank loan”.
+3. “The door is open” vs “The door is not open”.
+4. “A dog chased a cat” vs “A cat chased a dog”.
+
+**Important:** Ollama chat does not expose internal activations. The app separately loads the Hugging Face Gemma checkpoint for neural inspection. Accept Google's model licence and set HF_TOKEN if required. Use the same model size in both paths.
+""")
