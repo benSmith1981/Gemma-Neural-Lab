@@ -96,6 +96,34 @@ def capture_prompt_space(prompt, model_id, layer_index):
     tokens = tok.convert_ids_to_tokens(token_ids)
     return tok, model, device, tokens, vectors
 
+def get_contextual_token_activation(tok, model, device, text, term, occurrence, layer_index):
+    import torch
+    formatted = format_model_prompt(tok, text)
+    encoded = tok(formatted, return_tensors='pt', truncation=True, max_length=256, return_offsets_mapping=True)
+    offsets = encoded.pop('offset_mapping')[0].tolist()
+    batch = {k:v.to(device) for k,v in encoded.items()}
+    matches = list(re.finditer(r'\\b'+re.escape(term)+r'\\b', formatted, flags=re.IGNORECASE))
+    if occurrence >= len(matches):
+        raise ValueError(f'Could not find occurrence {occurrence+1} of “{term}” in the formatted text.')
+    start,end = matches[occurrence].span()
+    token_positions = [i for i,(a,b) in enumerate(offsets) if b>a and a<end and b>start]
+    if not token_positions:
+        raise ValueError(f'Could not map “{term}” to tokenizer positions.')
+    with torch.no_grad():
+        out = model(**batch, output_hidden_states=True, use_cache=False, return_dict=True)
+    layer_vectors = out.hidden_states[layer_index+1][0].float()
+    return torch.stack([layer_vectors[i] for i in token_positions]).mean(dim=0).detach(), token_positions[0], len(matches)
+
+def run_financial_bank_override(prompt, reference_text, model_id, layer_index, strength, max_new_tokens=120):
+    import torch
+    tok, model, device = load_interpreter(model_id, bool(os.getenv('HF_TOKEN')))
+    current_vector, token_position, count = get_contextual_token_activation(tok, model, device, prompt, 'bank', 0, layer_index)
+    financial_vector, _, _ = get_contextual_token_activation(tok, model, device, reference_text, 'bank', 0, layer_index)
+    direction = financial_vector - current_vector
+    baseline = generate_model_text(tok, model, device, prompt, max_new_tokens=max_new_tokens)
+    changed = generate_with_token_edits(tok, model, device, prompt, layer_index, {token_position: direction * float(strength)}, max_new_tokens=max_new_tokens)
+    return baseline, changed, token_position, float(torch.linalg.vector_norm(direction).item()), count
+
 def generate_with_token_edits(tok, model, device, prompt, layer_index, edits, max_new_tokens=100):
     import torch
     formatted = format_model_prompt(tok, prompt)
@@ -369,6 +397,31 @@ with token3d_tab:
     st.warning('These are temporary interventions on contextual token activations at one transformer layer. The graph is a 3D PCA projection of a much larger space; edits approximate movement along those three PCA directions. This does not rewrite the model weights or permanently change word meanings.')
     token_prompt=st.text_area('Sentence or prompt to investigate','The fisherman sat on the bank of the river. Explain what the bank means in this sentence.',height=90,key='token3d_prompt')
     token_layer=st.number_input('Transformer layer to inspect',min_value=0,max_value=63,value=12,step=1,key='token3d_layer')
+    st.markdown('### Targeted experiment: make “bank” mean the financial institution')
+    st.write('This experiment does not move bank towards the unrelated token “money”. It compares the activation of the first bank in your prompt with the activation of bank in a reference sentence where it clearly means a financial institution, then transfers that contextual difference onto the prompt occurrence.')
+    financial_reference=st.text_input('Financial meaning reference sentence','The customer sat inside the bank where he keeps his money.',key='bank_financial_reference')
+    override_strength=st.slider('Financial-context transfer strength',0.0,2.0,1.0,0.1,key='bank_override_strength',help='1.0 transfers the full measured activation difference at the selected layer; higher values amplify it.')
+    if st.button('🏦 Run financial-bank override experiment',type='primary',key='run_bank_override'):
+        try:
+            with st.spinner('Capturing financial and river-context bank activations, then generating both answers…'):
+                base,changed,position,delta_norm,occurrences=run_financial_bank_override(token_prompt,financial_reference,hf_model,int(token_layer),override_strength)
+                st.session_state['bank_override_result']={'baseline':base,'changed':changed,'position':position,'delta_norm':delta_norm,'strength':override_strength,'layer':int(token_layer),'occurrences':occurrences,'reference':financial_reference}
+            st.success('Financial-context intervention completed.')
+        except Exception as e:
+            st.error(f'Could not run the financial-bank override: {e}')
+            st.info('Use a prompt containing the word “bank”. The experiment targets the first occurrence in the prompt and requires a fast tokenizer with offset mappings.')
+    if st.session_state.get('bank_override_result'):
+        result=st.session_state['bank_override_result']
+        st.markdown('**Original vs financial-context intervention**')
+        left,right=st.columns(2)
+        with left:
+            st.markdown('**Original answer**')
+            st.write(result['baseline'])
+        with right:
+            st.markdown('**After financial-bank intervention**')
+            st.write(result['changed'])
+        st.caption(f"Changed first “bank” occurrence at token position {result['position']}, layer {result['layer']}, transfer strength {result['strength']:.1f}. Reference activation difference norm: {result['delta_norm']:.3f}.")
+    st.divider()
     if st.button('🔍 Capture word representations',type='primary',key='capture_3d_tokens'):
         try:
             with st.spinner('Capturing contextual token activations and building the 3D projection…'):
