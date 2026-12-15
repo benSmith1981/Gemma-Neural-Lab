@@ -125,11 +125,27 @@ def run_financial_bank_override(prompt, reference_text, model_id, layer_index, s
     return baseline, changed, token_position, float(torch.linalg.vector_norm(direction).item()), count
 
 
+def get_global_token_variants(tok, word):
+    # Gemma/SentencePiece may use different IDs for a word at a boundary,
+    # after whitespace, or next to punctuation. Collect exact single-token variants.
+    variants={}
+    for surface in [word, ' '+word, '\\n'+word, '('+word, '"'+word, "'"+word]:
+        ids=tok.encode(surface, add_special_tokens=False)
+        if len(ids)==1:
+            variants[int(ids[0])]=tok.convert_ids_to_tokens(int(ids[0]))
+    return variants
+
 def get_global_token_id(tok, word):
-    ids = tok.encode(word, add_special_tokens=False)
-    if len(ids) != 1:
-        return None, ids
-    return int(ids[0]), ids
+    variants=get_global_token_variants(tok,word)
+    if not variants:
+        ids=tok.encode(word,add_special_tokens=False)
+        return None,ids
+    # Prefer the whitespace-prefixed form, which is common inside sentences.
+    preferred=tok.encode(' '+word,add_special_tokens=False)
+    if len(preferred)==1:
+        return int(preferred[0]),preferred
+    token_id=next(iter(variants))
+    return token_id,[token_id]
 
 def nearest_vocab_tokens(tok, model, word, top_k=12):
     import torch
@@ -150,6 +166,8 @@ def nearest_vocab_tokens(tok, model, word, top_k=12):
 def generate_with_global_embedding_edits(tok, model, device, prompt, edits, max_new_tokens=120):
     import torch
     inputs = tok(format_model_prompt(tok, prompt), return_tensors='pt', truncation=True, max_length=256).to(device)
+    prompt_ids=inputs['input_ids'][0].detach().cpu().tolist()
+    match_counts={int(token_id):sum(1 for x in prompt_ids if x==int(token_id)) for token_id in edits}
     embedding = model.get_input_embeddings()
     def edit_embedding(_module, module_inputs, output):
         input_ids = module_inputs[0]
@@ -162,7 +180,8 @@ def generate_with_global_embedding_edits(tok, model, device, prompt, edits, max_
     try:
         with torch.no_grad():
             generated = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False, use_cache=False)
-        return tok.decode(generated[0, inputs['input_ids'].shape[1]:], skip_special_tokens=True).strip()
+        answer=tok.decode(generated[0, inputs['input_ids'].shape[1]:], skip_special_tokens=True).strip()
+        return answer, match_counts
     finally:
         handle.remove()
 
@@ -616,12 +635,14 @@ with global_vocab_tab:
                 records=[]; word_data={}
                 for word in vocab_targets:
                     token_id, pieces, neighbours=nearest_vocab_tokens(tok,model,word,10)
-                    if token_id is None:
-                        records.append({'Word':word,'Token pieces':str(tok.convert_ids_to_tokens(pieces)),'Status':'Multiple tokens; edit unavailable in this version'})
+                    variants=get_global_token_variants(tok,word)
+                    if token_id is None or not variants:
+                        records.append({'Word':word,'Token pieces':str(tok.convert_ids_to_tokens(pieces)),'Status':'No single-token variant found; cannot safely edit'})
                     else:
                         vector=model.get_input_embeddings().weight[token_id].detach().float().cpu().numpy()
-                        word_data[word]={'id':token_id,'vector':vector,'neighbours':neighbours}
-                        records.append({'Word':word,'Token':tok.convert_ids_to_tokens(token_id),'Token ID':token_id,'Status':'Editable'})
+                        variant_vectors={vid:model.get_input_embeddings().weight[vid].detach().float().cpu().numpy() for vid in variants}
+                        word_data[word]={'id':token_id,'token_ids':list(variants.keys()),'variant_tokens':variants,'vector':vector,'variant_vectors':variant_vectors,'neighbours':neighbours}
+                        records.append({'Word':word,'Token':tok.convert_ids_to_tokens(token_id),'Token IDs edited':str([(vid,variants[vid]) for vid in variants]),'Status':'Editable across detected word-boundary variants'})
                 st.session_state['global_vocab_data']={'words':word_data,'records':records,'model_id':hf_model}
             st.success(f'Loaded {len(word_data)} editable single-token words from the model vocabulary.')
         except Exception as e:
@@ -671,8 +692,23 @@ with global_vocab_tab:
             global_edits={}; edit_rows=[]
             def add_global_edit(source,target,delta,description):
                 import torch
-                global_edits[gd['words'][source]['id']]=torch.tensor(delta,dtype=torch.float32)
-                edit_rows.append({'Source':source,'Target / operation':target,'Strength':preset_strength,'Vector change L2':float(np.linalg.norm(delta)),'Experiment':description})
+                source_info=gd['words'][source]
+                target_info=gd['words'][target] if target in gd['words'] else None
+                for source_id in source_info['token_ids']:
+                    source_vector=source_info['variant_vectors'][source_id]
+                    if target_info:
+                        # Match boundary style where possible; otherwise use target's canonical vector.
+                        target_vector=target_info['vector']
+                        variant_surface=source_info['variant_tokens'][source_id]
+                        if variant_surface.startswith('▁') or variant_surface.startswith(' '):
+                            for target_id,target_surface in target_info['variant_tokens'].items():
+                                if target_surface.startswith('▁') or target_surface.startswith(' '):
+                                    target_vector=target_info['variant_vectors'][target_id]; break
+                        local_delta=(target_vector-source_vector)*preset_strength
+                    else:
+                        local_delta=delta
+                    global_edits[int(source_id)]=torch.tensor(local_delta,dtype=torch.float32)
+                edit_rows.append({'Source':source,'Target / operation':target,'Token variants edited':len(source_info['token_ids']),'Strength':preset_strength,'Vector change L2':float(np.linalg.norm(delta)),'Experiment':description})
             if preset_mode!='Manual editing':
                 required=['bank','money']
                 missing=[w for w in required if w not in gd['words']]
@@ -707,8 +743,10 @@ with global_vocab_tab:
                         if target!='(choose target)':
                             delta=(gd['words'][target]['vector']-gd['words'][word]['vector'])*strength
                             import torch
-                            global_edits[gd['words'][word]['id']]=torch.tensor(delta,dtype=torch.float32)
-                            edit_rows.append({'Source':word,'Target / operation':target,'Strength':strength,'Vector change L2':float(np.linalg.norm(delta)),'Experiment':'Manual association'})
+                            for source_id in gd['words'][word]['token_ids']:
+                                source_vector=gd['words'][word]['variant_vectors'][source_id]
+                                global_edits[int(source_id)]=torch.tensor((gd['words'][target]['vector']-source_vector)*strength,dtype=torch.float32)
+                            edit_rows.append({'Source':word,'Target / operation':target,'Token variants edited':len(gd['words'][word]['token_ids']),'Strength':strength,'Vector change L2':float(np.linalg.norm(delta)),'Experiment':'Manual association'})
             if global_edits:
                 st.dataframe(pd.DataFrame(edit_rows),use_container_width=True,hide_index=True)
                 if st.button('▶ Generate with globally edited word embeddings',type='primary',key='run_global_vocab'):
@@ -716,8 +754,8 @@ with global_vocab_tab:
                         with st.spinner('Generating baseline and globally edited answers…'):
                             tok,model,device=load_interpreter(hf_model,bool(os.getenv('HF_TOKEN')))
                             baseline=generate_model_text(tok,model,device,vocab_prompt)
-                            changed=generate_with_global_embedding_edits(tok,model,device,vocab_prompt,global_edits)
-                        st.session_state['global_vocab_output']={'baseline':baseline,'changed':changed,'edits':edit_rows}
+                            changed,match_counts=generate_with_global_embedding_edits(tok,model,device,vocab_prompt,global_edits)
+                        st.session_state['global_vocab_output']={'baseline':baseline,'changed':changed,'edits':edit_rows,'match_counts':match_counts}
                     except Exception as e:
                         st.error(f'Global embedding intervention failed: {e}')
             if st.session_state.get('global_vocab_output'):
@@ -729,7 +767,17 @@ with global_vocab_tab:
                 with right:
                     st.markdown('**Output with global vocabulary edits**')
                     st.write(result['changed'])
-                st.caption('The edited input embedding is applied to every matching token ID in the prompt and generated sequence. Later transformer layers still contextualise the token, so an output change is an experimental result, not a guaranteed semantic replacement.')
+                st.markdown('**Token-match diagnostic**')
+                match_rows=[]
+                for row in result['edits']:
+                    src=row['Source']
+                    ids=gd['words'][src]['token_ids']
+                    count=sum(result['match_counts'].get(int(i),0) for i in ids)
+                    match_rows.append({'Word':src,'Detected token variants':len(ids),'Occurrences actually edited in prompt':count})
+                st.dataframe(pd.DataFrame(match_rows),use_container_width=True,hide_index=True)
+                if any(r['Occurrences actually edited in prompt']==0 for r in match_rows):
+                    st.error('No matching token IDs were found in the prompt for at least one edited word. Check the tokenizer variants and prompt wording.')
+                st.caption('The intervention now edits detected beginning/space/newline/punctuation variants of each token, wherever those IDs occur. Later transformer layers still contextualise the token, so an output change is not guaranteed.')
 
 with guide_tab:
     st.subheader('What this lab actually measures')
