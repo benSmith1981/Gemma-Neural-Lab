@@ -102,7 +102,7 @@ def get_contextual_token_activation(tok, model, device, text, term, occurrence, 
     encoded = tok(formatted, return_tensors='pt', truncation=True, max_length=256, return_offsets_mapping=True)
     offsets = encoded.pop('offset_mapping')[0].tolist()
     batch = {k:v.to(device) for k,v in encoded.items()}
-    matches = list(re.finditer(r'\\b'+re.escape(term)+r'\\b', formatted, flags=re.IGNORECASE))
+    matches = list(re.finditer(r'\b'+re.escape(term)+r'\b', formatted, flags=re.IGNORECASE))
     if occurrence >= len(matches):
         raise ValueError(f'Could not find occurrence {occurrence+1} of “{term}” in the formatted text.')
     start,end = matches[occurrence].span()
