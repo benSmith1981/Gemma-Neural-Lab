@@ -404,6 +404,7 @@ with token3d_tab:
                     found.append(i)
             return found
         preset_edits={}
+        preset_shifts={}
         preset_summary=[]
         if preset!='Manual editing':
             bank_positions=find_token_occurrences('bank')
@@ -414,6 +415,7 @@ with token3d_tab:
             def add_preset(source_idx,target_idx,strength,label):
                 shift=(data['coords'][target_idx]-data['coords'][source_idx])*strength
                 preset_edits[source_idx]=data['pca'].components_.T @ (shift*data['coord_scale'])
+                preset_shifts[source_idx]=shift
                 preset_summary.append({'token':display_tokens[source_idx],'target':display_tokens[target_idx],'strength':strength,'experiment':label})
             try:
                 if preset.startswith('Disambiguation'):
@@ -446,6 +448,9 @@ with token3d_tab:
         frame=pd.DataFrame(data['coords'],columns=['PC1','PC2','PC3'])
         frame['Token']=display_tokens
         frame['Status']='Unchanged'
+        for edited_index, edited_shift in preset_shifts.items():
+            frame.loc[edited_index,['PC1','PC2','PC3']]=data['coords'][edited_index]+edited_shift
+            frame.loc[edited_index,'Status']='Edited'
         if preset=='Manual editing' and selected_indices:
             st.markdown('**Configure each selected token independently**')
             st.caption('For each selected token, choose a different target token and an association strength. Positive strength pulls its activation towards the target; negative strength pushes it away.')
