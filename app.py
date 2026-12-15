@@ -96,19 +96,25 @@ def capture_prompt_space(prompt, model_id, layer_index):
     tokens = tok.convert_ids_to_tokens(token_ids)
     return tok, model, device, tokens, vectors
 
-def generate_with_token_displacement(tok, model, device, prompt, layer_index, token_index, delta, max_new_tokens=100):
+def generate_with_token_displacement(tok, model, device, prompt, layer_index, token_indices, delta, max_new_tokens=100):
     import torch
     formatted = format_model_prompt(tok, prompt)
     inputs = tok(formatted, return_tensors='pt', truncation=True, max_length=256).to(device)
+    positions = sorted(set(int(i) for i in token_indices if 0 <= int(i) < inputs['input_ids'].shape[1]))
+    if not positions:
+        raise ValueError('No valid prompt token positions were selected.')
     module = transformer_layers(model)[layer_index]
-    def move_token(_module, _inputs, output):
+    def move_tokens(_module, _inputs, output):
         hidden = output[0] if isinstance(output, tuple) else output
-        if token_index >= hidden.shape[1]:
+        valid = [i for i in positions if i < hidden.shape[1]]
+        if not valid:
             return output
         changed = hidden.clone()
-        changed[:, token_index, :] += delta.to(device=hidden.device, dtype=hidden.dtype)
+        change = delta.to(device=hidden.device, dtype=hidden.dtype)
+        for position in valid:
+            changed[:, position, :] += change
         return (changed,) + output[1:] if isinstance(output, tuple) else changed
-    handle = module.register_forward_hook(move_token)
+    handle = module.register_forward_hook(move_tokens)
     try:
         with torch.no_grad():
             generated = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False, use_cache=False)
@@ -361,60 +367,84 @@ with steering_tab:
 
 
 with token3d_tab:
-    st.subheader('Move token representations in 3D')
-    st.write('Capture token activations at a chosen layer, project them into 3D, then move one token with the coordinate controls. The movement is mapped back through PCA and injected into that token activation during generation.')
-    st.warning('This is an approximate intervention in the three PCA directions only. It does not permanently move a word in Gemma’s embedding table or rewrite its weights.')
+    st.subheader('Move multiple token representations in 3D')
+    st.write('Select one or many tokens, then move their activation vectors together in a controlled direction. The 3D axes are standardised so slider values are meaningful relative movements, not raw activation magnitudes.')
+    st.warning('This is an approximate intervention in the three PCA directions at one layer. It changes selected token activations for one generation only; it does not rewrite Gemma weights or its vocabulary embeddings.')
     token_prompt=st.text_area('Prompt to investigate','A fisherman sat on the bank of the river. Explain what the bank means in this sentence.',height=90,key='token3d_prompt')
     token_layer=st.number_input('Transformer layer to inspect',min_value=0,max_value=63,value=12,step=1,key='token3d_layer')
     if st.button('🔍 Capture token positions',type='primary',key='capture_3d_tokens'):
         try:
-            with st.spinner('Capturing token activations and calculating the 3D projection…'):
+            with st.spinner('Capturing token activations and calculating a stable 3D projection…'):
                 tok,model,device,tokens,vectors=capture_prompt_space(token_prompt,hf_model,int(token_layer))
                 if len(tokens)<4: raise ValueError('Prompt produced too few tokens.')
                 pca=PCA(n_components=3)
-                coords=pca.fit_transform(vectors)
-                st.session_state['token3d']={'tokens':tokens,'vectors':vectors,'coords':coords,'pca':pca,'prompt':token_prompt,'layer':int(token_layer)}
-            st.success(f'Captured {len(tokens)} token positions at layer {int(token_layer)}.')
+                raw_coords=pca.fit_transform(vectors)
+                coord_scale=np.maximum(raw_coords.std(axis=0),1e-6)
+                coords=raw_coords/coord_scale
+                display_tokens=safe_tokens(tokens)
+                st.session_state['token3d']={'tokens':tokens,'vectors':vectors,'coords':coords,'raw_coords':raw_coords,'coord_scale':coord_scale,'pca':pca,'prompt':token_prompt,'layer':int(token_layer)}
+            st.success(f'Captured {len(tokens)} tokens at layer {int(token_layer)}. The graph now uses standard-deviation units.')
         except Exception as e:
             st.error(f'Could not capture 3D token space: {e}')
     if st.session_state.get('token3d'):
         data=st.session_state['token3d']
         display_tokens=safe_tokens(data['tokens'])
-        token_index=st.selectbox('Choose the token to move',range(len(display_tokens)),format_func=lambda i:f'{i}: {display_tokens[i]}',key='token3d_selected')
-        original=data['coords'][token_index]
-        key=f"token3d_position_{token_index}"
-        if key not in st.session_state: st.session_state[key]=original.tolist()
-        current=st.session_state[key]
-        st.markdown('**Move the selected token along the three PCA axes**')
-        sx,sy,sz=st.columns(3)
-        ranges=[]
-        for axis in range(3):
-            spread=max(float(np.ptp(data['coords'][:,axis])),1.0)
-            ranges.append((-spread*3,spread*3))
-        with sx: x_pos=st.slider('PC1',float(ranges[0][0]),float(ranges[0][1]),float(current[0]),step=max(ranges[0][1]/200,0.01),key=f't3x_{token_index}')
-        with sy: y_pos=st.slider('PC2',float(ranges[1][0]),float(ranges[1][1]),float(current[1]),step=max(ranges[1][1]/200,0.01),key=f't3y_{token_index}')
-        with sz: z_pos=st.slider('PC3',float(ranges[2][0]),float(ranges[2][1]),float(current[2]),step=max(ranges[2][1]/200,0.01),key=f't3z_{token_index}')
-        moved=np.array([x_pos,y_pos,z_pos],dtype=np.float32)
-        frame=pd.DataFrame(data['coords'],columns=['PC1','PC2','PC3'])
-        frame['Token']=display_tokens
-        frame['Selected']=['Selected' if i==token_index else 'Other tokens' for i in range(len(display_tokens))]
-        frame.loc[token_index,['PC1','PC2','PC3']]=moved
-        fig=px.scatter_3d(frame,x='PC1',y='PC2',z='PC3',color='Selected',text='Token',hover_data=['Token'],title='Token activation space · moved point shown in its new position')
-        fig.update_traces(marker=dict(size=7))
-        st.plotly_chart(fig,use_container_width=True)
-        st.caption('The other points stay fixed. The selected point is shown at your edited coordinates.')
-        delta_np=data['pca'].inverse_transform(moved.reshape(1,-1))[0]-data['pca'].inverse_transform(original.reshape(1,-1))[0]
-        st.metric('Intervention size (hidden-state L2 change)',f'{np.linalg.norm(delta_np):.3f}')
-        if st.button('▶ Generate with moved token',type='primary',key='apply_token_move'):
-            try:
-                with st.spinner('Running baseline and token-intervened generations…'):
-                    tok,model,device=load_interpreter(hf_model,bool(os.getenv('HF_TOKEN')))
-                    baseline=generate_model_text(tok,model,device,token_prompt)
-                    import torch
-                    changed=generate_with_token_displacement(tok,model,device,token_prompt,data['layer'],token_index,torch.tensor(delta_np))
-                st.session_state['token3d_output']={'baseline':baseline,'changed':changed,'token':display_tokens[token_index],'index':token_index,'layer':data['layer'],'delta':float(np.linalg.norm(delta_np))}
-            except Exception as e:
-                st.error(f'Could not generate with the moved token: {e}')
+        labels=[f'{i}: {token}' for i,token in enumerate(display_tokens)]
+        bank_matches=[i for i,t in enumerate(display_tokens) if 'bank' in t.lower()]
+        default_selection=bank_matches if bank_matches else ([i for i,t in enumerate(display_tokens) if not t.startswith('<')][-1:])
+        selected_labels=st.multiselect('Select any number of token positions to move',labels,default=[labels[i] for i in default_selection],key='token3d_multi')
+        selected_indices=[labels.index(label) for label in selected_labels]
+        if not selected_indices:
+            st.info('Select at least one token position to manipulate.')
+        else:
+            st.markdown('**Move all selected tokens together**')
+            st.caption('Values are measured in standard deviations of the token cloud. Zero leaves the representation unchanged. Small changes such as 0.1–0.5 are a sensible starting point.')
+            sx,sy,sz=st.columns(3)
+            with sx: dx=st.slider('Move along PC1',-3.0,3.0,0.0,0.05,key='token3d_dx')
+            with sy: dy=st.slider('Move along PC2',-3.0,3.0,0.0,0.05,key='token3d_dy')
+            with sz: dz=st.slider('Move along PC3',-3.0,3.0,0.0,0.05,key='token3d_dz')
+            shift=np.array([dx,dy,dz],dtype=np.float32)
+            moved_coords=data['coords'].copy()
+            moved_coords[selected_indices]+=shift
+            frame=pd.DataFrame(data['coords'],columns=['PC1','PC2','PC3'])
+            frame['Token']=display_tokens
+            frame['Selection']=['Selected' if i in selected_indices else 'Other tokens' for i in range(len(display_tokens))]
+            frame.loc[selected_indices,['PC1','PC2','PC3']]=moved_coords[selected_indices]
+            fig=px.scatter_3d(frame,x='PC1',y='PC2',z='PC3',color='Selection',text='Token',hover_data=['Token'],title='Token activation space · selected representations moved')
+            fig.update_traces(marker=dict(size=6))
+            st.plotly_chart(fig,use_container_width=True)
+            st.caption('The original cloud is in standard-deviation units. Selected tokens move together; unselected tokens remain fixed.')
+            # Convert the 3D displacement back to an approximate hidden-state displacement.
+            delta_raw=data['pca'].components_.T @ (shift*data['coord_scale'])
+            delta_norm=float(np.linalg.norm(delta_raw))
+            st.metric('Hidden-state change per selected token',f'{delta_norm:.4f}')
+            st.metric('Number of token positions being changed',len(selected_indices))
+            target_labels=[label for i,label in enumerate(labels) if i not in selected_indices]
+            target_label=st.selectbox('Optional: move towards another token instead', ['No target']+target_labels,key='token3d_target')
+            if target_label!='No target':
+                target_index=labels.index(target_label)
+                target_delta=(data['coords'][target_index]-data['coords'][selected_indices].mean(axis=0))*0.25
+                target_shift=target_delta
+                target_raw=data['pca'].components_.T @ (target_shift*data['coord_scale'])
+                st.caption(f'Move selected tokens 25% of the way towards {display_tokens[target_index]} in the displayed 3D space.')
+                delta_raw=target_raw
+                moved_coords=data['coords'].copy()
+                moved_coords[selected_indices]+=target_shift
+                frame.loc[selected_indices,['PC1','PC2','PC3']]=moved_coords[selected_indices]
+                fig=px.scatter_3d(frame,x='PC1',y='PC2',z='PC3',color='Selection',text='Token',hover_data=['Token'],title=f'Tokens moved towards {display_tokens[target_index]}')
+                fig.update_traces(marker=dict(size=6))
+                st.plotly_chart(fig,use_container_width=True)
+                delta_norm=float(np.linalg.norm(delta_raw))
+            if st.button('▶ Generate with moved token representations',type='primary',key='apply_token_move'):
+                try:
+                    with st.spinner('Running baseline and multi-token-intervened generations…'):
+                        tok,model,device=load_interpreter(hf_model,bool(os.getenv('HF_TOKEN')))
+                        baseline=generate_model_text(tok,model,device,token_prompt)
+                        import torch
+                        changed=generate_with_token_displacement(tok,model,device,token_prompt,data['layer'],selected_indices,torch.tensor(delta_raw,dtype=torch.float32))
+                    st.session_state['token3d_output']={'baseline':baseline,'changed':changed,'tokens':[display_tokens[i] for i in selected_indices],'indices':selected_indices,'layer':data['layer'],'delta':delta_norm}
+                except Exception as e:
+                    st.error(f'Could not generate with the moved tokens: {e}')
         if st.session_state.get('token3d_output'):
             out=st.session_state['token3d_output']
             left,right=st.columns(2)
@@ -422,9 +452,9 @@ with token3d_tab:
                 st.markdown('**Original model output**')
                 st.write(out['baseline'])
             with right:
-                st.markdown('**Output after moving token representation**')
+                st.markdown('**Output after moving token representations**')
                 st.write(out['changed'])
-            st.caption(f"Intervened on token {out['index']} ({out['token']}) at layer {out['layer']}. Hidden-state displacement: {out['delta']:.3f}.")
+            st.caption(f"Intervened on {len(out['indices'])} token positions ({', '.join(out['tokens'])}) at layer {out['layer']}. Per-token hidden-state displacement: {out['delta']:.4f}.")
 
 with guide_tab:
     st.subheader('What this lab actually measures')
