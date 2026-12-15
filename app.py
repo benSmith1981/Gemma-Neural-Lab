@@ -206,6 +206,73 @@ def capture_layerwise_word_representations(tok,model,device,prompt,word):
         layer_vectors.append(vector)
     return positions,np.asarray(layer_vectors)
 
+def find_word_positions(tok, text, word):
+    encoded=tok(text,return_tensors='pt',return_offsets_mapping=True,truncation=True,max_length=256)
+    offsets=encoded.pop('offset_mapping')[0].tolist()
+    start=text.lower().find(word.lower())
+    if start<0:
+        raise ValueError(f'Could not find “{word}” in: {text}')
+    end=start+len(word)
+    positions=[i for i,(a,b) in enumerate(offsets) if b>a and a<end and b>start]
+    if not positions:
+        raise ValueError(f'No tokenizer positions matched “{word}”.')
+    return encoded,positions
+
+def capture_context_trajectory(tok,model,device,text,word):
+    import torch
+    formatted=format_model_prompt(tok,text)
+    encoded,positions=find_word_positions(tok,formatted,word)
+    batch={k:v.to(device) for k,v in encoded.items()}
+    with torch.no_grad():
+        out=model(**batch,output_hidden_states=True,use_cache=False,return_dict=True)
+    vectors=np.asarray([state[0,positions,:].float().mean(dim=0).cpu().numpy() for state in out.hidden_states])
+    return vectors,positions,formatted
+
+def generate_with_context_transfer(tok,model,device,target_text,donor_text,word,layer_index,strength,max_new_tokens=120):
+    import torch
+    target_formatted=format_model_prompt(tok,target_text)
+    donor_formatted=format_model_prompt(tok,donor_text)
+    target_encoded,target_positions=find_word_positions(tok,target_formatted,word)
+    donor_encoded,donor_positions=find_word_positions(tok,donor_formatted,word)
+    target_batch={k:v.to(device) for k,v in target_encoded.items()}
+    donor_batch={k:v.to(device) for k,v in donor_encoded.items()}
+    layer=transformer_layers(model)[layer_index]
+    captured={}
+    def capture_hook(_module,_inputs,output):
+        hidden=output[0] if isinstance(output,tuple) else output
+        captured['vector']=hidden[0,donor_positions,:].float().mean(dim=0).detach()
+    handle=layer.register_forward_hook(capture_hook)
+    try:
+        with torch.no_grad():
+            model(**donor_batch,use_cache=False,return_dict=True)
+    finally:
+        handle.remove()
+    donor_vector=captured['vector']
+    target_capture={}
+    def target_hook(_module,_inputs,output):
+        hidden=output[0] if isinstance(output,tuple) else output
+        target_capture['vector']=hidden[0,target_positions,:].float().mean(dim=0).detach()
+    handle=layer.register_forward_hook(target_hook)
+    try:
+        with torch.no_grad():
+            model(**target_batch,use_cache=False,return_dict=True)
+    finally:
+        handle.remove()
+    delta=(donor_vector-target_capture['vector'])*float(strength)
+    def transfer_hook(_module,_inputs,output):
+        hidden=output[0] if isinstance(output,tuple) else output
+        changed=hidden.clone()
+        changed[:,target_positions,:]+=delta.to(device=hidden.device,dtype=hidden.dtype).view(1,1,-1)
+        return (changed,)+output[1:] if isinstance(output,tuple) else changed
+    handle=layer.register_forward_hook(transfer_hook)
+    try:
+        with torch.no_grad():
+            generated=model.generate(**target_batch,max_new_tokens=max_new_tokens,do_sample=False,use_cache=False)
+        answer=tok.decode(generated[0,target_batch['input_ids'].shape[1]:],skip_special_tokens=True).strip()
+    finally:
+        handle.remove()
+    return answer,float(torch.linalg.vector_norm(delta).cpu())
+
 def generate_with_global_embedding_edits(tok, model, device, prompt, edits, max_new_tokens=120):
     import torch
     inputs = tok(format_model_prompt(tok, prompt), return_tensors='pt', truncation=True, max_length=256).to(device)
@@ -300,7 +367,7 @@ with st.sidebar:
     hf_model = st.text_input('Hugging Face model ID', DEFAULT_HF_MODEL, help='Gemma downloads may require accepting Google’s licence on Hugging Face and setting HF_TOKEN.')
     st.caption('Ollama generates agent replies. Transformers loads corresponding Hugging Face weights to inspect hidden states.')
 
-agents_tab, compare_tab, network_tab, vector_tab, steering_tab, token3d_tab, global_vocab_tab, guide_tab = st.tabs(['🤖 Agent experiment', '🔬 Compare words & questions', '🕸️ Neural activity explorer', '🌌 Vector space explorer', '🧪 Feature steering lab', '🧊 3D token manipulation', '🌐 Global vocabulary space', '📘 How to interpret this'])
+agents_tab, compare_tab, network_tab, vector_tab, steering_tab, token3d_tab, global_vocab_tab, context_lab_tab, guide_tab = st.tabs(['🤖 Agent experiment', '🔬 Compare words & questions', '🕸️ Neural activity explorer', '🌌 Vector space explorer', '🧪 Feature steering lab', '🧊 3D token manipulation', '🌐 Global vocabulary space', '🧭 Context trajectory lab', '📘 How to interpret this'])
 
 with agents_tab:
     st.subheader('Watch agents reason together')
@@ -870,6 +937,97 @@ with global_vocab_tab:
                 if any(r['Occurrences actually edited in prompt']==0 for r in match_rows):
                     st.error('No matching token IDs were found in the prompt for at least one edited word. Check the tokenizer variants and prompt wording.')
                 st.caption('The intervention now edits detected beginning/space/newline/punctuation variants of each token, wherever those IDs occur. Later transformer layers still contextualise the token, so an output change is not guaranteed.')
+
+with context_lab_tab:
+    st.subheader('Context trajectory lab · compare meanings and transfer context')
+    st.write('Compare the same word in three different sentences, follow its hidden representation through every transformer layer, then transfer the representation from one sentence into another at a chosen layer.')
+    st.info('The 3D plot is a PCA projection for visual inspection. The intervention below operates on the full hidden-state vector at the selected transformer layer, not on the plotted 3D coordinates.')
+    target_word=st.text_input('Word to investigate','bank',key='ctx_word')
+    c1,c2,c3=st.columns(3)
+    with c1:
+        sentence_a=st.text_area('Context A · river meaning','The fisherman sat on the bank of the river.',height=100,key='ctx_sentence_a')
+    with c2:
+        sentence_b=st.text_area('Context B · financial meaning','The customer deposited money at the bank.',height=100,key='ctx_sentence_b')
+    with c3:
+        sentence_c=st.text_area('Context C · aircraft meaning','The aircraft entered a steep bank during its turn.',height=100,key='ctx_sentence_c')
+    if st.button('🧬 Compare all three contextual trajectories',type='primary',key='ctx_compare'):
+        try:
+            with st.spinner('Capturing the target word through every transformer layer in all three contexts…'):
+                tok,model,device=load_interpreter(hf_model,bool(os.getenv('HF_TOKEN')))
+                trajectories={}
+                for name,sentence in [('River',sentence_a),('Financial',sentence_b),('Aircraft',sentence_c)]:
+                    trajectories[name]=capture_context_trajectory(tok,model,device,sentence,target_word)[0]
+                st.session_state['context_lab_data']={'trajectories':trajectories,'word':target_word,'sentences':{'River':sentence_a,'Financial':sentence_b,'Aircraft':sentence_c}}
+            st.success('Captured all three trajectories.')
+        except Exception as e:
+            st.error(f'Could not compare contexts: {e}')
+    if st.session_state.get('context_lab_data'):
+        cd=st.session_state['context_lab_data']
+        trajectories=cd['trajectories']
+        if all(len(v)>=3 for v in trajectories.values()):
+            all_vectors=np.vstack(list(trajectories.values()))
+            projection=PCA(n_components=3)
+            all_coords=projection.fit_transform(all_vectors)
+            names=list(trajectories.keys())
+            rows=[]; offset=0
+            for name in names:
+                for li,vector in enumerate(trajectories[name]):
+                    rows.append({'PC1':all_coords[offset,0],'PC2':all_coords[offset,1],'PC3':all_coords[offset,2],'Layer':li,'Context':name,'Label':f'{name} · L{li}'})
+                    offset+=1
+            trajectory_frame=pd.DataFrame(rows)
+            st.markdown('**Three contextual trajectories through the network**')
+            trajectory_fig=px.line_3d(trajectory_frame,x='PC1',y='PC2',z='PC3',color='Context',markers=True,hover_data=['Layer','Context'],title=f'How “{cd["word"]}” changes across three contexts')
+            st.plotly_chart(trajectory_fig,use_container_width=True)
+            st.caption('Each line follows the target word from embedding output through successive transformer blocks. PCA is fitted jointly across all three contexts so their paths share the same axes.')
+        st.markdown('**How similar are the meanings at each layer?**')
+        import torch
+        layer_count=min(len(v) for v in trajectories.values())
+        sim_rows=[]
+        for li in range(layer_count):
+            names=list(trajectories.keys())
+            for i in range(len(names)):
+                for j in range(i+1,len(names)):
+                    va=trajectories[names[i]][li]; vb=trajectories[names[j]][li]
+                    sim=float(np.dot(va,vb)/(np.linalg.norm(va)*np.linalg.norm(vb)+1e-12))
+                    sim_rows.append({'Layer':li,'Context pair':f'{names[i]} vs {names[j]}','Cosine similarity':sim})
+        sim_frame=pd.DataFrame(sim_rows)
+        sim_fig=px.line(sim_frame,x='Layer',y='Cosine similarity',color='Context pair',markers=True,title='Context similarity across transformer layers')
+        st.plotly_chart(sim_fig,use_container_width=True)
+        st.dataframe(sim_frame[sim_frame['Layer'].isin(sorted(set([0,1,2,layer_count//4,layer_count//2,3*layer_count//4,layer_count-1])))].round(4),use_container_width=True,hide_index=True)
+        st.divider()
+        st.markdown('**Change the sentence by transferring a word representation from another context**')
+        st.write('Choose a target sentence, a donor sentence, and a transformer layer. The selected word in the target receives a scaled activation difference pointing towards the same word in the donor context.')
+        target_context=st.selectbox('Sentence to change',['River','Financial','Aircraft'],index=0,key='ctx_target')
+        donor_context=st.selectbox('Representation to borrow from',['Financial','River','Aircraft'],index=1,key='ctx_donor')
+        if target_context==donor_context:
+            st.warning('Choose two different contexts for a meaningful transfer.')
+        else:
+            available_layers=len(trajectories[target_context])-1
+            intervention_layer=st.slider('Transformer layer for intervention',0,available_layers,min(available_layers//2,available_layers),1,key='ctx_intervention_layer')
+            intervention_strength=st.slider('Transfer strength',0.0,2.0,1.0,0.05,key='ctx_intervention_strength')
+            st.caption('0 = no change; 1 = replace the target word activation with the donor-context activation at this layer (approximately); values above 1 exaggerate the transfer.')
+            if st.button('▶ Generate with transferred contextual representation',type='primary',key='ctx_transfer_run'):
+                try:
+                    with st.spinner('Running original and context-transferred generations…'):
+                        tok,model,device=load_interpreter(hf_model,bool(os.getenv('HF_TOKEN')))
+                        target_text=cd['sentences'][target_context]
+                        donor_text=cd['sentences'][donor_context]
+                        baseline=generate_model_text(tok,model,device,target_text)
+                        changed,delta_norm=generate_with_context_transfer(tok,model,device,target_text,donor_text,cd['word'],intervention_layer,intervention_strength)
+                        st.session_state['context_lab_output']={'baseline':baseline,'changed':changed,'target':target_context,'donor':donor_context,'layer':intervention_layer,'strength':intervention_strength,'delta_norm':delta_norm,'target_text':target_text}
+                except Exception as e:
+                    st.error(f'Context transfer failed: {e}')
+            if st.session_state.get('context_lab_output'):
+                result=st.session_state['context_lab_output']
+                left,right=st.columns(2)
+                with left:
+                    st.markdown('**Original output**')
+                    st.write(result['baseline'])
+                with right:
+                    st.markdown('**Output after context transfer**')
+                    st.write(result['changed'])
+                st.caption(f"Transferred {result['target']} → {result['donor']} at layer {result['layer']}, strength {result['strength']}. Full-vector displacement L2: {result['delta_norm']:.4f}.")
+                st.caption('This changes the target word activation for the selected prompt at one layer during generation. It does not permanently change model weights.')
 
 with guide_tab:
     st.subheader('What this lab actually measures')
