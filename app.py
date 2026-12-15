@@ -273,7 +273,7 @@ def generate_with_layerwise_steering(tok,model,device,prompt,word,directions,lay
         for handle in handles: handle.remove()
 
 def semantic_bias_score(text):
-    financial={'money','finance','financial','bank','banker','account','accounts','loan','loans','mortgage','investment','investments','credit','deposit','deposited','savings','capital','interest'}
+    financial={'money','finance','financial','banker','account','accounts','loan','loans','mortgage','investment','investments','credit','deposit','deposited','savings','capital','interest'}
     river={'river','water','shore','shoreline','fisherman','fishermen','muddy','grassy','stream','lake','boat','flood','flooded','riverbank'}
     words=set(re.findall(r"[a-z]+",text.lower()))
     f=len(words & financial); r=len(words & river)
